@@ -31,6 +31,17 @@ static String safeGetPref(const char *key, const String &def = "") {
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
+// Добавляет в JSON статуса диагностику восстановления после сбоя питания:
+// признак "вода обработана" и счётчик восстановлений режима.
+static void addRuntimeInfo(DynamicJsonDocument& doc, SystemFlags& flags) {
+  JsonObject rt = doc.createNestedObject("runtime");
+  rt["water_treated"] = flags.waterTreated ? 1 : 0;
+  rt["restore_count"] = getRuntimeRestoreCount();
+  rt["last_restore_ts"] = getRuntimeLastRestoreTs();
+  rt["restored_state"] = (int)getRuntimeRestoredState();
+  rt["restored_state_text"] = getStateText(getRuntimeRestoredState());
+}
+
 // Helper to stringify macro values into adjacent string literals inside raw HTML
 #define _STR(x) #x
 #define STR(x) _STR(x)
@@ -99,9 +110,9 @@ static bool isClientOnSoftApSubnet(const IPAddress& remoteIp) {
 }
 
 static bool isWifiRecoveryMode() {
-  wifi_mode_t mode = WiFi.getMode();
-  bool apActive = (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA);
-  return apActive && !isStaReallyConnected();
+  // Реальное состояние softAP, а не только бит режима: режим AP_STA может
+  // оставаться выставленным при уже неработающем AP-интерфейсе.
+  return wifi_isAPActive() && !isStaReallyConnected();
 }
 
 static String settingsSessionId = "";
@@ -150,15 +161,14 @@ static void broadcastStatus() {
 
   // Ограничиваем количество WS клиентов (макс 4), закрываем старые соединения
   ws.cleanupClients(4);
-  DynamicJsonDocument doc(768);
+  DynamicJsonDocument doc(1024);
   doc["uptime"] = millis() / 1000;
   doc["ip"] = wifi_getIP();
   doc["mac"] = getMacString();
 
   WifiState wifiSt = wifi_getState();
   bool wifiConnected = isStaReallyConnected();
-  wifi_mode_t mode = WiFi.getMode();
-  bool apActive = (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA);
+  bool apActive = wifi_isAPActive();
   JsonObject wifi = doc.createNestedObject("wifi");
   wifi["connected"] = wifiConnected ? 1 : 0;
   wifi["state"] = (int)wifiSt;
@@ -220,6 +230,9 @@ static void broadcastStatus() {
   f["manualMode"] = flags.manualMode;
   doc["control_mode"] = flags.manualMode ? "manual" : "auto";
 
+  // Диагностика восстановления после сбоя питания
+  addRuntimeInfo(doc, flags);
+
   // MQTT status
   JsonObject mqtt = doc.createNestedObject("mqtt");
   mqtt["enabled"] = preferences.getBool(PREF_KEY_MQTT_ENABLED, DEFAULT_MQTT_ENABLED);
@@ -246,15 +259,14 @@ static void broadcastStatus() {
 
 // Send status immediately (no rate limiting) — used after control actions
 static void sendStatusNow() {
-  DynamicJsonDocument doc(768);
+  DynamicJsonDocument doc(1024);
   doc["uptime"] = millis() / 1000;
   doc["ip"] = wifi_getIP();
   doc["mac"] = getMacString();
 
   WifiState wifiSt = wifi_getState();
   bool wifiConnected = isStaReallyConnected();
-  wifi_mode_t mode = WiFi.getMode();
-  bool apActive = (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA);
+  bool apActive = wifi_isAPActive();
   JsonObject wifi = doc.createNestedObject("wifi");
   wifi["connected"] = wifiConnected ? 1 : 0;
   wifi["state"] = (int)wifiSt;
@@ -315,7 +327,10 @@ static void sendStatusNow() {
   f["blinkState"] = flags.blinkState;
   f["manualMode"] = flags.manualMode;
   doc["control_mode"] = flags.manualMode ? "manual" : "auto";
- 
+
+  // Диагностика восстановления после сбоя питания
+  addRuntimeInfo(doc, flags);
+
   // Emergency status
   JsonObject emergency = doc.createNestedObject("emergency");
   emergency["active"] = isInEmergencyMode();
@@ -584,15 +599,14 @@ static void handleStatus(AsyncWebServerRequest* request) {
   Serial.printf("[Web] GET /status from %s\n", clientIP.toString().c_str());
 
   String ip = wifi_getIP();
-  DynamicJsonDocument doc(768);
+  DynamicJsonDocument doc(1024);
   doc["ip"] = ip;
   doc["mac"] = getMacString();
   doc["uptime"] = millis() / 1000;
 
   WifiState wifiSt = wifi_getState();
   bool wifiConnected = isStaReallyConnected();
-  wifi_mode_t mode = WiFi.getMode();
-  bool apActive = (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA);
+  bool apActive = wifi_isAPActive();
   JsonObject wifi = doc.createNestedObject("wifi");
   wifi["connected"] = wifiConnected ? 1 : 0;
   wifi["state"] = (int)wifiSt;
@@ -652,6 +666,9 @@ static void handleStatus(AsyncWebServerRequest* request) {
   f["blinkState"] = flags.blinkState;
   f["manualMode"] = flags.manualMode;
   doc["control_mode"] = flags.manualMode ? "manual" : "auto";
+
+  // Диагностика восстановления после сбоя питания
+  addRuntimeInfo(doc, flags);
 
   // MQTT status
   JsonObject mqtt = doc.createNestedObject("mqtt");
@@ -1154,6 +1171,24 @@ void initWebServer() {
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/status", HTTP_GET, handleStatus);
+
+  // Диагностика Wi-Fi: реальное состояние AP/STA (в т.ч. когда AP "залипла")
+  server.on("/api/wifi_status", HTTP_GET, [](AsyncWebServerRequest* request) {
+    DynamicJsonDocument doc(1024);
+    doc["state"] = (int)wifi_getState();
+    doc["sta_connected"] = isStaReallyConnected() ? 1 : 0;
+    doc["ssid"] = wifi_getSSID();
+    doc["ip"] = wifi_getIP();
+    doc["ap_running"] = wifi_isAPActive() ? 1 : 0;
+    doc["ap_ip"] = wifi_getAPIP();
+    doc["ap_clients"] = WiFi.softAPgetStationNum();
+    doc["attempts"] = wifi_getAttemptCount();
+    doc["stats"] = wifi_getStats();
+    String out;
+    serializeJson(doc, out);
+    request->send(200, "application/json", out);
+  });
+
   server.on("/control", HTTP_GET, handleControl);
   server.on("/legacy", HTTP_GET, handleLegacy);
   // Admin UI moved to SPIFFS (data/logfilter.html) — embedded copy removed to save flash

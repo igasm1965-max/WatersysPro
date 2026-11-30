@@ -162,7 +162,7 @@ struct SystemFlags {
   uint8_t displayLocked : 1;          ///< Дисплей заблокирован (не обновляется в фоне)
   uint8_t manualMode : 1;             ///< 1 = ручной режим, 0 = автоматический режим
   uint8_t backwashDryRunError : 1;    ///< Ошибка сухого хода при обратной промывке
-  uint8_t reserved_flags4 : 1;
+  uint8_t waterTreated : 1;           ///< 1 = вода в баке 1 прошла полную обработку (settling завершён)
   uint8_t reserved_flags5 : 1;
   uint8_t reserved_flags6 : 1;
   uint8_t reserved_flags7 : 1;

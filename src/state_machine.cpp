@@ -8,6 +8,8 @@
 
 #include "config.h"
 #include "emergency.h"
+#include "prefs.h"
+#include "sensors.h"
 #include "structures.h"
 #include "utils.h"
 
@@ -41,21 +43,39 @@ static bool isValidTransition(SystemState from, SystemState to) {
 
 // Centralized state transition helper — applies outputs, updates timestamps and logs.
 void changeState(SystemState newState) {
+    extern SystemFlags flags;
     // FSM state uses `systemContext` explicitly.
 
     if (newState == systemContext.currentState) return;
 
+    SystemState fromState = systemContext.currentState;
+
     // Validate transition
-    if (!isValidTransition(systemContext.currentState, newState)) {
+    if (!isValidTransition(fromState, newState)) {
         saveEventLog(LOG_WARNING, EVENT_UNEXPECTED_STATE_CHANGE, (uint16_t)newState);
     }
 
-    Serial.printf("[FSM] State change: %d -> %d\n", systemContext.currentState, newState);
-    systemContext.previousState = systemContext.currentState;
+    Serial.printf("[FSM] State change: %d -> %d\n", fromState, newState);
+    systemContext.previousState = fromState;
     systemContext.currentState = newState;
 
+    // Признак "вода обработана" обновляем ДО записи чекпоинта:
+    //  - завершение отстаивания => вода прошла полный цикл обработки;
+    //  - начало наполнения бака 1 => в бак поступила новая (сырая) вода.
+    if (fromState == STATE_SETTLING) {
+        flags.waterTreated = 1;
+    }
+    if (newState == STATE_FILLING_TANK1) {
+        flags.waterTreated = 0;
+    }
+
+    // Чекпоинт пишем ДО включения выходов: если питание пропадёт сразу после
+    // перехода, после рестарта незавершённая фаза будет восстановлена, а не
+    // потеряна (иначе необработанная вода уйдёт в чистый бак).
+    saveRuntimeState(true);
+
     // Apply outputs immediately and set start time
-    applyStateOutputs(systemContext.currentState);
+    applyStateOutputs(newState);
     systemContext.stateStartTime = millis();
 
     // Log state change
@@ -130,6 +150,135 @@ void applyStateOutputs(SystemState state) {
         default:
             break;
     }
+}
+
+/// Применяет восстановленное после сбоя питания состояние.
+/// ВАЖНО: вызывать только после initSensors()/initDisplay(), чтобы включать
+/// насосы на основании актуальных показаний датчиков, а не нулей.
+void applyRestoredState() {
+    extern SystemFlags flags;
+    extern uint32_t ozonationDuration;
+    extern uint32_t aerationDuration;
+    extern uint32_t setlingDuration;
+    extern uint32_t filterWashDuration;
+    extern uint32_t currentOzonationRemaining;
+    extern uint32_t currentAerationRemaining;
+    extern uint32_t currentSetlingRemaining;
+    extern uint32_t currentBackwashRemaining;
+    extern void turnOffAllRelays();
+    extern void readUltrasonicSensors();
+    extern void checkTankEmptyStatus();
+    extern void startPumpEmergencyMonitoring();
+    extern void startPump2EmergencyMonitoring();
+    extern void stopPumpEmergencyMonitoring();
+    extern void stopPump2EmergencyMonitoring();
+    extern void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param);
+
+    // Обновляем уровни перед включением любых выходов.
+    readUltrasonicSensors();
+    checkTankEmptyStatus();
+
+    if (flags.manualMode) {
+        turnOffAllRelays();
+        Serial.println("[FSM] Restore: manual mode saved — relays stay OFF");
+        saveEventLog(LOG_INFO, EVENT_RUNTIME_STATE_RESTORED, (uint16_t)STATE_IDLE);
+        return;
+    }
+
+    SystemState restored = systemContext.currentState;
+    bool applied = true;
+
+    switch (restored) {
+        case STATE_IDLE:
+            turnOffAllRelays();
+            break;
+
+        case STATE_FILLING_TANK1: {
+            extern int tank1Level;
+            extern TankParams tank1;
+            currentOzonationRemaining = 0;
+            currentAerationRemaining = 0;
+            currentSetlingRemaining = 0;
+            currentBackwashRemaining = 0;
+            if (tank1Level > tank1.minLevel) {
+                // Бак ещё не полон — можно продолжать наполнение
+                applyStateOutputs(STATE_FILLING_TANK1);
+                startPumpEmergencyMonitoring();
+            } else {
+                // Бак уже полон: не дёргаем насос, на первом тике FSM уйдёт в озонацию
+                Serial.println("[FSM] Restore: tank1 already full — pump1 not started");
+                turnOffAllRelays();
+            }
+            break;
+        }
+
+        case STATE_OZONATION:
+            currentOzonationRemaining = ozonationDuration;
+            currentAerationRemaining = 0;
+            currentSetlingRemaining = 0;
+            currentBackwashRemaining = 0;
+            applyStateOutputs(STATE_OZONATION);
+            break;
+
+        case STATE_AERATION:
+            currentOzonationRemaining = 0;
+            currentAerationRemaining = aerationDuration;
+            currentSetlingRemaining = 0;
+            currentBackwashRemaining = 0;
+            applyStateOutputs(STATE_AERATION);
+            break;
+
+        case STATE_SETTLING:
+            currentOzonationRemaining = 0;
+            currentAerationRemaining = 0;
+            currentSetlingRemaining = setlingDuration;
+            currentBackwashRemaining = 0;
+            applyStateOutputs(STATE_SETTLING);
+            break;
+
+        case STATE_FILTRATION:
+            // Перекачка в чистый бак: запускаем только если есть куда и откуда.
+            if (flags.tank2Empty && !flags.tank1Empty) {
+                applyStateOutputs(STATE_FILTRATION);
+                startPump2EmergencyMonitoring();
+            } else {
+                Serial.println("[FSM] Restore: filtration skipped (tank levels) -> IDLE");
+                turnOffAllRelays();
+                systemContext.currentState = STATE_IDLE;
+                applied = false;
+            }
+            break;
+
+        case STATE_BACKWASH:
+            // Промывка требует воды в баке 2; иначе безопасно уходим в IDLE.
+            if (!flags.tank2Empty) {
+                currentBackwashRemaining = filterWashDuration;
+                applyStateOutputs(STATE_BACKWASH);
+                startPump2EmergencyMonitoring();
+            } else {
+                Serial.println("[FSM] Restore: backwash skipped (tank2 empty) -> IDLE");
+                turnOffAllRelays();
+                flags.backwashInProgress = 0;
+                systemContext.currentState = STATE_IDLE;
+                applied = false;
+            }
+            break;
+
+        default:
+            turnOffAllRelays();
+            systemContext.currentState = STATE_IDLE;
+            applied = false;
+            break;
+    }
+
+    systemContext.stateStartTime = millis();
+
+    if (applied) {
+        Serial.printf("[FSM] Restore: phase %s restarted from the beginning\n",
+                      getStateText(systemContext.currentState));
+    }
+    saveEventLog(LOG_INFO, EVENT_RUNTIME_STATE_RESTORED,
+                 (uint16_t)systemContext.currentState);
 }
 
 // ============ ОБРАБОТКА СОСТОЯНИЙ ============
@@ -253,6 +402,14 @@ void processAutomaticControl() {
     extern void exitBackwashScreen();
     extern void saveBackwashTimestamp();
 
+    // Переключение ручной/автоматический режим сохраняем в чекпоинт,
+    // иначе после сбоя питания устройство "забудет" про ручной режим.
+    static bool lastManualModeSaved = false;
+    if (flags.manualMode != lastManualModeSaved) {
+        lastManualModeSaved = flags.manualMode;
+        saveRuntimeState(true);
+    }
+
     // В ручном режиме автоматика полностью отключена, вмешательство FSM запрещено.
     if (flags.manualMode) {
         if (systemContext.currentState != STATE_IDLE) {
@@ -263,6 +420,9 @@ void processAutomaticControl() {
             flags.waterTreatmentInProgress = 0;
             flags.backwashInProgress = 0;
         }
+        // Ручные операции могли перекачать/смешать воду — считаем её необработанной,
+        // чтобы после возврата в автоматику она прошла обработку заново.
+        flags.waterTreated = 0;
         return;
     }
 
@@ -323,16 +483,32 @@ void processAutomaticControl() {
         systemContext.currentState, tank1Level, tank2Level, flags.tank1Empty, flags.tank2Empty);
     // applyStateOutputs вызывается выше только при смене состояния
     switch (systemContext.currentState) {
-        case STATE_IDLE:
-            // Защита: если waterTreatmentInProgress остался =1, но мы в IDLE — сбрасываем
-            if (flags.waterTreatmentInProgress) {
-                Serial.println("[FSM] WARNING: waterTreatmentInProgress=1 in IDLE! Clearing.");
-                saveEventLog(LOG_WARNING, EVENT_UNEXPECTED_STATE_CHANGE, 0);
-                flags.waterTreatmentInProgress = 0;
-            }
+        case STATE_IDLE: {
             if (flags.backwashInProgress) {
                 Serial.println("[FSM] WARNING: backwashInProgress=1 in IDLE! Clearing.");
                 flags.backwashInProgress = 0;
+            }
+
+            // ПРЕДОХРАНИТЕЛЬ: если цикл был прерван (пропало питание во время
+            // озонации/аэрации/отстаивания), воду НЕЛЬЗЯ перекачивать в чистый бак.
+            // Вместо сброса признака возвращаем цикл к обработке.
+            if (flags.waterTreatmentInProgress) {
+                if (flags.tank1Empty) {
+                    // В баке 1 нет воды — прерывать нечего
+                    Serial.println("[FSM] Interrupted cycle but tank1 is empty — clearing");
+                    flags.waterTreatmentInProgress = 0;
+                } else if (nightPauseActive) {
+                    // Ночью не запускаем, но признак сохраняем — обработаем утром
+                    break;
+                } else {
+                    Serial.println("[FSM] SAFETY: interrupted treatment — restarting ozonation");
+                    saveEventLog(LOG_WARNING, EVENT_WATER_RETREATMENT, 0);
+                    flags.waterTreated = 0;
+                    flags.waterTreatmentInProgress = 1;
+                    changeState(STATE_OZONATION);
+                    currentOzonationRemaining = ozonationDuration;
+                    break;
+                }
             }
 
             // Ночью из IDLE ничего нового не запускаем
@@ -363,9 +539,21 @@ void processAutomaticControl() {
                     changeState(STATE_FILLING_TANK1);
                     startPumpEmergencyMonitoring();
                 }
-                // Приоритет 3: Фильтрация
+                // Приоритет 3: Фильтрация — ТОЛЬКО для обработанной воды
                 else if (flags.tank2Empty && !flags.tank1Empty) {
                     if (nightPauseActive) break;
+
+                    if (!flags.waterTreated) {
+                        // В баке 1 вода без полной обработки — сначала обработка,
+                        // а не перекачка в чистый бак.
+                        Serial.println(
+                            "[FSM] SAFETY: untreated water in tank1 — ozonation instead of filtration");
+                        saveEventLog(LOG_WARNING, EVENT_WATER_RETREATMENT, 0);
+                        flags.waterTreatmentInProgress = 1;
+                        changeState(STATE_OZONATION);
+                        currentOzonationRemaining = ozonationDuration;
+                        break;
+                    }
 
                     changeState(STATE_FILTRATION);
                     if (flags.firstFiltrationCycle) {
@@ -378,6 +566,7 @@ void processAutomaticControl() {
                 }
             }
             break;
+        }
 
         case STATE_FILLING_TANK1:
             // Заполнение завершено - переход к озонированию (бак полон = расстояние минимально)

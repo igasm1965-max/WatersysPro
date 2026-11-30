@@ -2,7 +2,7 @@
 
 WaterSysPro - это full-stack проект автоматизации водоочистки на базе прошивки ESP32, backend-сервиса Node.js и мобильного приложения React Native.
 
-![Версия](https://img.shields.io/badge/version-1.3.5-blue)
+![Версия](https://img.shields.io/badge/version-1.4.0-blue)
 ![Статус](https://img.shields.io/badge/status-active-brightgreen)
 ![Лицензия](https://img.shields.io/badge/license-MIT-green)
 
@@ -181,7 +181,7 @@ Backend предоставляет API-точки для внешних клие
 Полный указатель — [DOCUMENTATION_INDEX.md](DOCUMENTATION_INDEX.md). Ключевые документы:
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - архитектура системы
-- [CHANGELOG.md](CHANGELOG.md) - история версий (v1.3.5, v1.3.0, v1.2.2, v1.2.1, v1.2.0, v1.1.0, v1.0.0)
+- [CHANGELOG.md](CHANGELOG.md) - история версий (v1.4.0, v1.3.8, v1.3.5, v1.3.0, v1.2.2, v1.2.1, v1.2.0, v1.1.0, v1.0.0)
 - [plans/DEPLOY_INSTRUCTIONS.md](plans/DEPLOY_INSTRUCTIONS.md) - деплой на VPS и сборка APK
 - [docs/SD_INTEGRATION.md](docs/SD_INTEGRATION.md) - детали SD-интеграции
 - [NTP_SYNC_IMPLEMENTATION.md](NTP_SYNC_IMPLEMENTATION.md) - синхронизация времени через NTP
@@ -189,7 +189,7 @@ Backend предоставляет API-точки для внешних клие
 
 ## Текущее состояние
 
-- **Текущая версия: 1.3.5**
+- **Текущая версия: 1.4.0**
 - Проект финализирован: прошивка, backend и мобильное приложение работают.
 - Production hardening выполнен (v1.2.2): TLS-валидация, CORS, аутентификация Mosquitto.
 - Добавлен мониторинг: Prometheus + Grafana (v1.3.0).

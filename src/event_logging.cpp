@@ -168,6 +168,9 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
       case EVENT_SYSTEM_STOP: return LOG_FILTER_STATECHANGE;
       case EVENT_SYSTEM_STATE_CHANGE:
       case EVENT_UNEXPECTED_STATE_CHANGE: return LOG_FILTER_STATECHANGE;
+      case EVENT_RUNTIME_STATE_RESTORED:
+      case EVENT_RUNTIME_RESTORE_REPEATED:
+      case EVENT_WATER_RETREATMENT: return LOG_FILTER_STATECHANGE;
       default: return 0;
     }
   };    
@@ -734,6 +737,9 @@ const char* getEventText(uint16_t eventCode) {
                                   return "Unexpected state change";
     case EVENT_RUNTIME_STATE_RESTORED:
                                   return "Runtime state restored";
+    case EVENT_WATER_RETREATMENT:  return "Untreated water - treatment restarted";
+    case EVENT_RUNTIME_RESTORE_REPEATED:
+                                  return "Repeated power-loss restores";
     case EVENT_WIFI_CONNECTED:     return "Wi-Fi connected";
     case EVENT_WIFI_AP_STARTED:    return "Wi-Fi AP started";
     case EVENT_BACKWASH_DRY_RUN:   return "Backwash dry run detected";
@@ -856,6 +862,11 @@ void getEventTypeLong(LogLevel level, uint8_t eventType, uint16_t param, char* b
       char stateDesc[24];
       getStateDescription(param, stateDesc, sizeof(stateDesc));
       snprintf(extra, sizeof(extra), "; state=%s", stateDesc);
+      break;
+    }
+    case EVENT_RUNTIME_RESTORE_REPEATED: {
+      // param содержит накопленное количество восстановлений после сбоев питания
+      snprintf(extra, sizeof(extra), "; count=%u", (unsigned)param);
       break;
     }
     default:

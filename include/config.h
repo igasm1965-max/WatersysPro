@@ -83,10 +83,34 @@ using SafeLCD = LiquidCrystal_I2C;
 #define EVENT_TIMEZONE_CHANGED 21 ///< Событие: Часовой пояс изменен
 #define EVENT_BACKWASH_DRY_RUN 22 ///< Событие: Сухой ход при обратной промывки
 #define EVENT_WIFI_WEAK_SIGNAL 23 ///< Событие: Слабый сигнал Wi-Fi (RSSI < -75 dBm)
+#define EVENT_WATER_RETREATMENT 24 ///< Событие: вода в баке 1 требует повторной обработки (перекачка заблокирована)
+#define EVENT_RUNTIME_RESTORE_REPEATED 25 ///< Событие: повторные восстановления режима после сбоя питания
 
 // ============ PREFERENCES KEYS ============
 #define PREF_KEY_LANG_EN "lang_en"  ///< bool: true=English output, false=Русский
 #define PREF_KEY_TIMEZONE "timezone"  ///< int8: часовой пояс в часах от UTC
+
+// ============ RUNTIME STATE CHECKPOINT (power-loss recovery) ============
+// Чекпоинт незавершённого цикла обработки воды. Пишется синхронно при каждом
+// переходе состояния, чтобы после пропажи питания автоматика возобновила
+// незавершённую фазу с её начала и НЕ перекачивала необработанную воду.
+#define RT_STATE_VERSION 2               ///< Версия формата чекпоинта
+#define PREF_KEY_RT_VALID "rt_valid"     ///< u8: 1 = чекпоинт валиден
+#define PREF_KEY_RT_VER "rt_ver"         ///< u8: версия формата
+#define PREF_KEY_RT_STATE "rt_state"     ///< u8: незавершённая фаза (SystemState)
+#define PREF_KEY_RT_PREV "rt_prev"       ///< u8: предыдущая фаза
+#define PREF_KEY_RT_WT "rt_wt"           ///< u8: waterTreatmentInProgress
+#define PREF_KEY_RT_BWIP "rt_bwip"       ///< u8: backwashInProgress
+#define PREF_KEY_RT_FCN "rt_fcn"         ///< u8: filterCleaningNeeded
+#define PREF_KEY_RT_FFC "rt_ffc"         ///< u8: firstFiltrationCycle
+#define PREF_KEY_RT_TREATED "rt_treated" ///< u8: вода в баке 1 прошла полную обработку
+#define PREF_KEY_RT_MANUAL "rt_man"      ///< u8: manualMode на момент сбоя
+#define PREF_KEY_RT_TS "rt_ts"           ///< u32: Unix-время сбоя (0, если RTC недоступен)
+#define PREF_KEY_RT_RESTORES "rt_rst"    ///< u32: счётчик восстановлений после сбоев питания
+#define PREF_KEY_RT_RESTORE_TS "rt_rts"  ///< u32: Unix-время последнего восстановления
+#define RT_RESTORE_WARN_THRESHOLD 3      ///< После N восстановлений подряд пишем предупреждение
+#define RT_STATE_SAVE_MIN_INTERVAL_MS 3000UL   ///< Антидребезг записи чекпоинта
+#define RT_STATE_PERIODIC_SAVE_MS 300000UL     ///< Страховочная запись раз в 5 минут
 
 // ============ КОДЫ НАСТРОЕК ============
 #define SETTING_TIMER_SETLING 0
@@ -247,6 +271,10 @@ enum eEncoderState {
 #define ADMIN_TOKEN_MAX_LEN 20  ///< Максимальная длина admin token (используется по всему коду)
 #define PREF_KEY_WIFI_SSID "wifi_ssid"
 #define PREF_KEY_WIFI_PASS "wifi_pass"
+// Политика точки доступа: 1 = AP 192.168.4.1 включена всегда (сервисный доступ),
+// 0 = AP отключается после успешного подключения к внешней сети (режим экономии).
+#define PREF_KEY_AP_ALWAYS_ON "ap_always"
+#define DEFAULT_AP_ALWAYS_ON 1
 
 // ============ MQTT PREFERENCES ============
 #define PREF_KEY_MQTT_ENABLED "mqtt_en"
@@ -302,7 +330,7 @@ enum eEncoderState {
 
 // ============ ВЕРСИЯ ПРОШИВКИ ============
 /// Актуальная версия прошивки (синхронизировать с файлом VERSION)
-#define FIRMWARE_VERSION "1.3.5"
+#define FIRMWARE_VERSION "1.4.0"
 
 // ============ КОНСТАНТЫ РЕЛЕ ============
 #define RELAY_PUMP1 0       ///< Реле насоса 1

@@ -7,6 +7,7 @@
 #include "prefs.h"
 #include "config.h"
 #include "structures.h"
+#include "state_machine.h"  // getStateText() for checkpoint diagnostics
 #include "esp_system.h"   // esp_random() for secure token/password generation
 
 // ============ ИНИЦИАЛИЗАЦИЯ ХРАНИЛИЩА ============
@@ -268,69 +269,165 @@ void saveScheduleSettings() {
 }
 
 // ============ СОХРАНЕНИЕ СОСТОЯНИЯ РАБОТЫ ============
+//
+// Чекпоинт незавершённого цикла нужен для одной критичной задачи: после
+// пропажи питания автоматика не должна перекачивать в чистый бак воду,
+// которая ещё не прошла озонацию/аэрацию/отстаивание. Поэтому в NVS
+// сохраняется сама фаза и признак "вода не обработана", а не остатки
+// таймеров — после рестарта незавершённая фаза запускается с начала.
 
-void saveRuntimeState() {
+static uint32_t runtimeRestoreCount = 0;
+static uint32_t runtimeLastRestoreTs = 0;
+static SystemState runtimeRestoredState = STATE_IDLE;
+static unsigned long lastRuntimeSaveMs = 0;
+static bool runtimeSaveInitialized = false;
+
+void saveRuntimeState(bool force) {
   extern Preferences preferences;
-  // Use `systemContext` for FSM globals in this module
-  extern uint32_t currentOzonationRemaining;
-  extern uint32_t currentAerationRemaining;
-  extern uint32_t currentSetlingRemaining;
-  extern uint32_t currentBackwashRemaining;
   extern SystemFlags flags;
   extern RTC_DS3231 rtc;
 
-  DateTime now = rtc.now();
+  unsigned long nowMs = millis();
+  if (!force && runtimeSaveInitialized &&
+      (nowMs - lastRuntimeSaveMs) < RT_STATE_SAVE_MIN_INTERVAL_MS) {
+    return;  // антидребезг: слишком частые записи в NVS не нужны
+  }
 
-  preferences.putUChar("rt_valid", 1);
-  preferences.putUChar("rt_state", (uint8_t)systemContext.currentState);
-  preferences.putULong("rt_oz", currentOzonationRemaining);
-  preferences.putULong("rt_aer", currentAerationRemaining);
-  preferences.putULong("rt_set", currentSetlingRemaining);
-  preferences.putULong("rt_bw", currentBackwashRemaining);
-  preferences.putUChar("rt_wt", flags.waterTreatmentInProgress ? 1 : 0);
-  preferences.putUChar("rt_bwip", flags.backwashInProgress ? 1 : 0);
-  preferences.putULong("rt_ts", now.unixtime());
+  uint32_t ts = 0;
+  if (flags.rtcInitialized) {
+    ts = rtc.now().unixtime();
+  }
+
+  preferences.putUChar(PREF_KEY_RT_VER, RT_STATE_VERSION);
+  preferences.putUChar(PREF_KEY_RT_STATE, (uint8_t)systemContext.currentState);
+  preferences.putUChar(PREF_KEY_RT_PREV, (uint8_t)systemContext.previousState);
+  preferences.putUChar(PREF_KEY_RT_WT, flags.waterTreatmentInProgress ? 1 : 0);
+  preferences.putUChar(PREF_KEY_RT_BWIP, flags.backwashInProgress ? 1 : 0);
+  preferences.putUChar(PREF_KEY_RT_FCN, flags.filterCleaningNeeded ? 1 : 0);
+  preferences.putUChar(PREF_KEY_RT_FFC, flags.firstFiltrationCycle ? 1 : 0);
+  preferences.putUChar(PREF_KEY_RT_TREATED, flags.waterTreated ? 1 : 0);
+  preferences.putUChar(PREF_KEY_RT_MANUAL, flags.manualMode ? 1 : 0);
+  preferences.putULong(PREF_KEY_RT_TS, ts);
+  // Валидность пишем последней, чтобы частично записанный чекпоинт не читался
+  preferences.putUChar(PREF_KEY_RT_VALID, 1);
+
+  lastRuntimeSaveMs = nowMs;
+  runtimeSaveInitialized = true;
 }
 
-bool loadRuntimeState() {
+RuntimeRestoreResult loadRuntimeState() {
   extern Preferences preferences;
-  // Use `systemContext` for FSM globals in this module
+  extern SystemFlags flags;
+  extern RTC_DS3231 rtc;
   extern uint32_t currentOzonationRemaining;
   extern uint32_t currentAerationRemaining;
   extern uint32_t currentSetlingRemaining;
   extern uint32_t currentBackwashRemaining;
-  extern SystemFlags flags;
   extern unsigned long filterOperationStartTime;
 
-  if (preferences.getUChar("rt_valid", 0) == 0) {
-    return false;
+  if (preferences.getUChar(PREF_KEY_RT_VALID, 0) == 0) {
+    return RT_RESTORE_NONE;
   }
 
-  SystemState savedState = (SystemState)preferences.getUChar("rt_state", STATE_IDLE);
-  uint32_t oz = preferences.getULong("rt_oz", 0);
-  uint32_t aer = preferences.getULong("rt_aer", 0);
-  uint32_t setl = preferences.getULong("rt_set", 0);
-  uint32_t bw = preferences.getULong("rt_bw", 0);
-  bool wt = preferences.getUChar("rt_wt", 0) != 0;
-  bool bwip = preferences.getUChar("rt_bwip", 0) != 0;
+  uint8_t ver = preferences.getUChar(PREF_KEY_RT_VER, 0);
+  uint8_t stateRaw = preferences.getUChar(PREF_KEY_RT_STATE, 0xFF);
+  uint8_t prevRaw = preferences.getUChar(PREF_KEY_RT_PREV, 0xFF);
 
-  if (savedState == STATE_IDLE) {
-    return false;
+  if (ver != RT_STATE_VERSION || stateRaw > (uint8_t)STATE_BACKWASH ||
+      prevRaw > (uint8_t)STATE_BACKWASH) {
+    Serial.printf("[PREFS] Runtime checkpoint invalid (ver=%u state=%u prev=%u)\n",
+                  (unsigned)ver, (unsigned)stateRaw, (unsigned)prevRaw);
+    preferences.putUChar(PREF_KEY_RT_VALID, 0);
+    return RT_RESTORE_INVALID;
   }
+
+  SystemState savedState = (SystemState)stateRaw;
+
+  // Флаги цикла
+  flags.waterTreatmentInProgress = preferences.getUChar(PREF_KEY_RT_WT, 0) ? 1 : 0;
+  flags.backwashInProgress = preferences.getUChar(PREF_KEY_RT_BWIP, 0) ? 1 : 0;
+  flags.filterCleaningNeeded = preferences.getUChar(PREF_KEY_RT_FCN, 0) ? 1 : 0;
+  flags.firstFiltrationCycle = preferences.getUChar(PREF_KEY_RT_FFC, 0) ? 1 : 0;
+  flags.waterTreated = preferences.getUChar(PREF_KEY_RT_TREATED, 0) ? 1 : 0;
+  flags.manualMode = preferences.getUChar(PREF_KEY_RT_MANUAL, 0) ? 1 : 0;
+
+  // Ручной режим: автоматика не должна ничего запускать, реле остаются выключены.
+  if (flags.manualMode) {
+    savedState = STATE_IDLE;
+    flags.waterTreatmentInProgress = 0;
+    flags.backwashInProgress = 0;
+    // В ручном режиме воду могли перекачать/смешать — считаем её необработанной.
+    flags.waterTreated = 0;
+  }
+
+  // Согласование фазы и флагов
+  switch (savedState) {
+    case STATE_IDLE:
+      flags.waterTreatmentInProgress = 0;
+      flags.backwashInProgress = 0;
+      break;
+    case STATE_FILLING_TANK1:
+      // Наполнение только началось — обработка ещё не стартовала.
+      flags.waterTreatmentInProgress = 0;
+      flags.backwashInProgress = 0;
+      flags.waterTreated = 0;
+      break;
+    case STATE_OZONATION:
+    case STATE_AERATION:
+    case STATE_SETTLING:
+      flags.waterTreatmentInProgress = 1;
+      flags.backwashInProgress = 0;
+      flags.waterTreated = 0;
+      break;
+    case STATE_FILTRATION:
+      flags.waterTreatmentInProgress = 0;
+      flags.backwashInProgress = 0;
+      break;
+    case STATE_BACKWASH:
+      flags.waterTreatmentInProgress = 0;
+      flags.backwashInProgress = 1;
+      break;
+    default:
+      break;
+  }
+
+  // Остатки таймеров больше не используются: незавершённая фаза начнётся с нуля.
+  currentOzonationRemaining = 0;
+  currentAerationRemaining = 0;
+  currentSetlingRemaining = 0;
+  currentBackwashRemaining = 0;
 
   systemContext.currentState = savedState;
-  currentOzonationRemaining = oz;
-  currentAerationRemaining = aer;
-  currentSetlingRemaining = setl;
-  currentBackwashRemaining = bw;
-  flags.waterTreatmentInProgress = wt ? 1 : 0;
-  flags.backwashInProgress = bwip ? 1 : 0;
-
+  systemContext.previousState = (SystemState)prevRaw;
   systemContext.stateStartTime = millis();
   filterOperationStartTime = millis();
 
-  return true;
+  // Диагностика повторных восстановлений
+  uint32_t cnt = preferences.getULong(PREF_KEY_RT_RESTORES, 0);
+  if (cnt < 0xFFFFFFFFUL) cnt++;
+  preferences.putULong(PREF_KEY_RT_RESTORES, cnt);
+  runtimeRestoreCount = cnt;
+
+  uint32_t ts = 0;
+  if (flags.rtcInitialized) {
+    ts = rtc.now().unixtime();
+  }
+  preferences.putULong(PREF_KEY_RT_RESTORE_TS, ts);
+  runtimeLastRestoreTs = ts;
+  runtimeRestoredState = savedState;
+
+  Serial.printf("[PREFS] Runtime checkpoint restored: state=%s (%u), waterTreated=%u, count=%lu\n",
+                getStateText(savedState), (unsigned)savedState, (unsigned)flags.waterTreated,
+                (unsigned long)runtimeRestoreCount);
+
+  return RT_RESTORE_OK;
 }
+
+uint32_t getRuntimeRestoreCount() { return runtimeRestoreCount; }
+
+uint32_t getRuntimeLastRestoreTs() { return runtimeLastRestoreTs; }
+
+SystemState getRuntimeRestoredState() { return runtimeRestoredState; }
 
 /// Сохраняет параметры баков
 void saveTankSettings() {

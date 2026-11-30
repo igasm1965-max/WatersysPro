@@ -18,6 +18,10 @@ String wifi_getSSID();
 int wifi_getAttemptCount();
 String wifi_getIP();
 
+// AP diagnostics: реальное состояние softAP (не только бит режима)
+bool wifi_isAPActive();
+String wifi_getAPIP();
+
 // NTP synchronization flag
 bool wifi_needsNTPSync();
 void wifi_clearNTPSyncFlag();

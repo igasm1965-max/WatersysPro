@@ -53,8 +53,6 @@ extern void updateCountdownTimers();
 extern void checkForHang();
 extern void saveWDTStats();
 extern const char* getResetReason();
-extern void saveRuntimeState();
-extern bool loadRuntimeState();
 extern void runSystemDiagnostics();
 extern void restoreBackwashTimer();
 extern void loadSafetySettings();
@@ -258,98 +256,9 @@ void initPins();
 void loopESP32();
 
 #ifdef ENABLE_WIFI
-void initWiFi() {
-    Serial.println("[WiFi] Initializing...");
-
-    // Read credentials only if they exist to avoid the Preferences
-    // library logging an error when the key is absent.
-    String ssid = "";
-    String pass = "";
-    if (preferences.isKey(PREF_KEY_WIFI_SSID)) {
-        ssid = preferences.getString(PREF_KEY_WIFI_SSID, "");
-    }
-    if (preferences.isKey(PREF_KEY_WIFI_PASS)) {
-        pass = preferences.getString(PREF_KEY_WIFI_PASS, "");
-    }
-
-    if (ssid.length() > 0) {
-        Serial.printf("[WiFi] Trying STA: %s\n", ssid.c_str());
-        WiFi.begin(ssid.c_str(), pass.c_str());
-        int attempts = 0;
-        while (WiFi.status() != WL_CONNECTED && attempts < 20) {
-            delay(500);
-            Serial.print(".");
-            attempts++;
-        }
-        if (WiFi.status() == WL_CONNECTED) {
-            Serial.println("\n[WiFi] Connected, IP: " + WiFi.localIP().toString());
-            lcd.clear();
-            lcd.setCursor(0, 0);
-            lcd.print("WiFi: CONNECTED");
-            lcd.setCursor(0, 1);
-            lcd.print("IP:");
-            lcd.print(WiFi.localIP().toString());
-            delay(1500);
-            return;
-        } else {
-            Serial.println("\n[WiFi] STA failed");
-        }
-    } else {
-        Serial.println("[WiFi] No saved SSID");
-    }
-
-    // Start softAP fallback
-    uint64_t mac = ESP.getEfuseMac();
-    char apName[24];
-    sprintf(apName, "WSystem-%02X%02X", (uint8_t)(mac >> 16), (uint8_t)(mac >> 8));
-    // Configure AP address to known default and start softAP fallback
-    IPAddress localIp(192, 168, 4, 1);
-    IPAddress gateway(192, 168, 4, 1);
-    IPAddress subnet(255, 255, 255, 0);
-    if (!WiFi.softAPConfig(localIp, gateway, subnet)) {
-        Serial.println("[WiFi] softAPConfig failed");
-    }
-
-    if (WiFi.softAP(apName)) {
-        Serial.printf("[WiFi] AP started: %s\n", apName);
-        Serial.printf("[WiFi] AP IP: %s\n", WiFi.softAPIP().toString().c_str());
-
-        // Log specific AP events
-        WiFi.onEvent(
-            [](WiFiEvent_t event, WiFiEventInfo_t info) {
-                Serial.printf("[WiFi] AP station connected, stations: %d\n",
-                              WiFi.softAPgetStationNum());
-            },
-            ARDUINO_EVENT_WIFI_AP_STACONNECTED);
-
-        WiFi.onEvent(
-            [](WiFiEvent_t event, WiFiEventInfo_t info) {
-                Serial.printf("[WiFi] AP station disconnected, stations: %d\n",
-                              WiFi.softAPgetStationNum());
-            },
-            ARDUINO_EVENT_WIFI_AP_STADISCONNECTED);
-
-        // Also log STA events (if ever in STA mode)
-        WiFi.onEvent(
-            [](WiFiEvent_t event, WiFiEventInfo_t info) {
-                Serial.printf("[WiFi] STA got IP: %s\n", WiFi.localIP().toString().c_str());
-            },
-            ARDUINO_EVENT_WIFI_STA_GOT_IP);
-
-        WiFi.onEvent([](WiFiEvent_t event,
-                        WiFiEventInfo_t info) { Serial.printf("[WiFi] STA disconnected\n"); },
-                     ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-
-        lcd.clear();
-        lcd.setCursor(0, 0);
-        lcd.print("AP: ");
-        lcd.print(apName);
-        lcd.setCursor(0, 1);
-        lcd.print("Connect to AP");
-    } else {
-        Serial.println("[WiFi] softAP failed");
-    }
-}
+// Единственный путь инициализации Wi-Fi — initWifiManager() из wifi_manager.cpp.
+// Дублирующая реализация softAP удалена: два независимых пути запуска AP
+// приводили к конфликтам режимов и повторной регистрации обработчиков событий.
 #endif
 
 // ============ SETUP - ИНИЦИАЛИЗАЦИЯ СИСТЕМЫ ============
@@ -456,6 +365,14 @@ void setup() {
       ArduinoOTA.setPassword("watersys_ota");  // Пароль для OTA (изменить в продакшене)
       ArduinoOTA.onStart([]() {
         turnOffAllRelays();  // Безопасность: выключаем все реле при начале обновления
+        // После OTA устройство перезагрузится. Фиксируем IDLE, чтобы не
+        // возобновлять прерванную фазу; вода при этом остаётся помеченной
+        // как необработанная и пройдёт обработку заново.
+        systemContext.currentState = STATE_IDLE;
+        systemContext.previousState = STATE_IDLE;
+        flags.waterTreatmentInProgress = 0;
+        flags.backwashInProgress = 0;
+        saveRuntimeState(true);
         Serial.println("[OTA] Update started — relays OFF");
       });
       ArduinoOTA.onEnd([]() {
@@ -483,12 +400,35 @@ void setup() {
     // Восстановление таймера промывки после инициализации RTC
     restoreBackwashTimer();
 
-    // Восстановление состояния после перезагрузки
-    if (loadRuntimeState()) {
-        saveEventLog(LOG_INFO, EVENT_RUNTIME_STATE_RESTORED, (uint16_t)systemContext.currentState);
+    // Восстановление чекпоинта незавершённого цикла.
+    // Здесь читаются только данные (состояние и флаги). Выходы (реле) будут
+    // применены позже — после initSensors()/initDisplay(), чтобы не включать
+    // насосы по нулевым показаниям датчиков.
+    RuntimeRestoreResult restoreResult = loadRuntimeState();
+    if (restoreResult == RT_RESTORE_INVALID) {
+        // Повреждённый чекпоинт — безопасный старт: воду считаем необработанной,
+        // чтобы она не попала в чистый бак без обработки.
+        flags.manualMode = 0;
+        flags.waterTreatmentInProgress = 0;
+        flags.backwashInProgress = 0;
+        flags.waterTreated = 0;
+        systemContext.currentState = STATE_IDLE;
+        systemContext.previousState = STATE_IDLE;
+        systemContext.stateStartTime = millis();
+        Serial.println("[SETUP] Runtime checkpoint invalid — safe IDLE start");
+        saveEventLog(LOG_ERROR, EVENT_UNEXPECTED_STATE_CHANGE, 0);
+    } else if (restoreResult == RT_RESTORE_OK) {
+        uint32_t restoreCount = getRuntimeRestoreCount();
+        Serial.printf("[SETUP] Restoring phase %s after power loss (count=%lu)\n",
+                      getStateText(systemContext.currentState), (unsigned long)restoreCount);
+        if (restoreCount >= RT_RESTORE_WARN_THRESHOLD) {
+            // Частые сбои питания: цикл перезапускается снова и снова.
+            // Работу не блокируем, но предупреждаем в журнале и веб-интерфейсе.
+            saveEventLog(LOG_WARNING, EVENT_RUNTIME_RESTORE_REPEATED,
+                         (uint16_t)restoreCount);
+        }
     } else {
-        // Если состояние не восстановлено (был IDLE) — принудительно очищаем флаги цикла,
-        // чтобы избежать рассинхрона flags vs state
+        // Чекпоинта нет — обычный старт
         flags.waterTreatmentInProgress = 0;
         flags.backwashInProgress = 0;
     }
@@ -508,20 +448,19 @@ void setup() {
     // Инициализация аварийного мониторинга
     initEmergencyMonitoring();
 
+    // Датчики и дисплей инициализированы — можно безопасно применять
+    // восстановленную фазу (включить реле и армить защиту насосов).
+    if (restoreResult == RT_RESTORE_OK) {
+        applyRestoredState();
+    } else {
+        turnOffAllRelays();
+    }
+
     // Флаги инициализации завершены
     flags.backlightOn = true;
     flags.displayOn = true;
     flags.setupComplete = true;
 
-    // Принудительный старт из IDLE — очищаем флаги, которые могли остаться
-    // от восстановленного состояния (loadRuntimeState восстанавливает флаги,
-    // но далее мы всё равно стартуем из IDLE)
-    systemContext.currentState = STATE_IDLE;
-    systemContext.previousState = STATE_IDLE;
-    systemContext.stateStartTime = millis();
-    flags.manualMode = 0;
-    flags.waterTreatmentInProgress = 0;
-    flags.backwashInProgress = 0;
     lastActivityTime = millis();
     loopStartTime = millis();
 
@@ -608,8 +547,7 @@ void loopESP32() {
     loopWifiManager();
 
     // Синхронизация NTP если WiFi только что подключился
-    extern bool wifi_needsNTPSync();
-    extern void wifi_clearNTPSyncFlag();
+    // (wifi_needsNTPSync / wifi_clearNTPSyncFlag объявлены в wifi_manager.h)
     extern void syncTimeWithNTP();
 
     if (wifi_needsNTPSync()) {
@@ -684,9 +622,11 @@ void loopESP32() {
         saveWDTStats();
     }
 
-    // Сохранение состояния работы (каждые 30 секунд)
-    if (isTimeElapsed(runtimeStateSaveTimerLast, 30000)) {
-        saveRuntimeState();
+    // Страховочная запись чекпоинта раз в 5 минут. Основные записи происходят
+    // синхронно при смене состояния (changeState), поэтому частый опрос не нужен
+    // и только изнашивает NVS.
+    if (isTimeElapsed(runtimeStateSaveTimerLast, RT_STATE_PERIODIC_SAVE_MS)) {
+        saveRuntimeState(false);
     }
 
     // Мягкая задержка

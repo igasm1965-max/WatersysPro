@@ -52,6 +52,11 @@ void startWaterTreatmentCycle();
 /// Применение выходов для заданного состояния
 void applyStateOutputs(SystemState state);
 
+/// Применение восстановленного после сбоя питания состояния:
+/// читает датчики, запускает незавершённую фазу с начала и армит защиту насосов.
+/// Вызывать ТОЛЬКО после initSensors()/initDisplay().
+void applyRestoredState();
+
 /// Централизованный переход состояний — применяет выходы, логирует и обновляет таймеры
 void changeState(SystemState newState);
 

@@ -6,6 +6,22 @@
 
 extern Preferences preferences;
 
+// ============================================================================
+// Константы
+// ============================================================================
+
+static const unsigned long MAX_WIFI_BACKOFF_MS = 60000;    ///< Максимальный backoff попыток STA
+static const unsigned long WIFI_ATTEMPT_TIMEOUT_MS = 15000;///< Таймаут одной попытки STA
+static const int WIFI_MAX_ATTEMPTS = 3;                    ///< Попыток STA до перехода в AP-only
+// В AP+STA одно радио делит время между AP и STA. Если роутер недоступен,
+// сканирование/ассоциация STA периодически прерывают beacon'ы AP, и клиенты
+// отваливаются. Поэтому после неудачных попыток радио переводится в AP-only,
+// а STA повторяется редко и контролируемо.
+static const unsigned long STA_RETRY_AFTER_SUSPEND_MS = 300000; ///< Повторная попытка STA из AP-only (5 мин)
+
+static const unsigned long AP_CHECK_INTERVAL_MS = 30000;        ///< Период проверки живости AP
+static const unsigned long AP_RESTART_MIN_INTERVAL_MS = 300000; ///< Не чаще 1 рестарта AP в 5 минут при "залипшем" интерфейсе
+
 // Convenience wrapper that only calls getString when the key
 // actually exists; this prevents the Preferences library from
 // emitting "NOT_FOUND" errors during normal first-boot operation.
@@ -16,6 +32,10 @@ static String safeGet(const char *key, const String &def = "") {
     return def;
 }
 
+// ============================================================================
+// Состояние модуля
+// ============================================================================
+
 static WifiState wifiState = WIFI_IDLE;
 static String cachedSsid = "";
 static String cachedPass = "";
@@ -24,15 +44,31 @@ static unsigned long lastAttemptEndMs = 0;
 static int attemptCount = 0;
 static bool attemptInProgress = false;
 static unsigned long currentBackoffMs = 2000;
-static const unsigned long MAX_WIFI_BACKOFF_MS = 120000;
-static const unsigned long WIFI_ATTEMPT_TIMEOUT_MS = 15000;
-static const int WIFI_MAX_ATTEMPTS = 10;
 
-static unsigned long lastProcessTime = 0;
-static bool needsNTPSync = false;
+// --- состояние точки доступа -------------------------------------------------
+// apRunning — единственный достоверный признак того, что softAP запущена.
+// Флаг нужен потому, что WiFi.getMode() может показывать WIFI_AP_STA,
+// хотя сам AP-интерфейс уже "упал" (например, после смены режима).
+static bool apRunning = false;
+// fallbackApActive — AP уже поднята как fallback после исчерпания попыток STA.
+// Без этого флага startAP() вызывалась на каждой итерации главного цикла
+// (каждые ~20 мс), из-за чего DHCP не успевал выдать адрес клиенту.
+static bool fallbackApActive = false;
+// staSuspended — STA-попытки приостановлены, радио работает только в режиме AP.
+// Это единственный способ гарантировать стабильные beacon'ы точки доступа,
+// когда сохранённый роутер недоступен.
+static bool staSuspended = false;
+static unsigned long staSuspendedSince = 0;
+static unsigned long lastDisconnectLogMs = 0;
 static unsigned long lastAPCheckTime = 0;
-static const unsigned long AP_CHECK_INTERVAL_MS = 30000; // Проверять AP каждые 30 секунд
+static unsigned long lastAPRestartMs = 0;
 static unsigned int apRestartCount = 0;
+static const char *lastApRestartReason = "none";
+// Запрос на восстановление AP из обработчика событий Wi-Fi
+// (нельзя вызывать softAP() напрямую из колбэка WiFi-задачи).
+static volatile bool apRecoveryRequested = false;
+
+static bool needsNTPSync = false;
 
 static String makeApName() {
   uint64_t mac = ESP.getEfuseMac();
@@ -41,58 +77,200 @@ static String makeApName() {
   return String(apName);
 }
 
-static void startAP() {
-  String apName = makeApName();
-  IPAddress localIp(192,168,4,1);
-  IPAddress gateway(192,168,4,1);
-  IPAddress subnet(255,255,255,0);
-  // ensure AP mode at least, preserve STA if already connected
-  WiFi.softAPConfig(localIp, gateway, subnet);
-  WiFi.mode(WIFI_AP_STA);
-  if (WiFi.softAP(apName.c_str())) {
-    Serial.printf("[WiFi] AP started: %s\n", apName.c_str());
-    Serial.printf("[WiFi] AP IP: %s\n", WiFi.softAPIP().toString().c_str());
-    saveEventLog(LOG_INFO, EVENT_WIFI_AP_STARTED, 0);
-    wifiState = WIFI_IDLE;
-    apRestartCount++;
-    lastAPCheckTime = millis();
-  } else {
-    Serial.println("[WiFi] softAP failed");
-    wifiState = WIFI_FAILED;
-  }
+/// AP действительно работает: флаг выставлен и интерфейс имеет IP.
+static bool isApActive() {
+  return apRunning && ((uint32_t)WiFi.softAPIP() != 0);
 }
 
-// Проверяет состояние точки доступа и перезапускает при необходимости
+// ============================================================================
+// Точка доступа
+// ============================================================================
+
+/**
+ * @brief Поднимает softAP, если она ещё не запущена.
+ *
+ * Идемпотентна: повторный вызов при работающей AP ничего не делает и не рвёт
+ * DHCP-сессии подключённых клиентов.
+ *
+ * Порядок вызовов важен для Arduino-ESP32 3.x: AP-интерфейс создаётся только
+ * при переключении режима, поэтому softAPConfig() до WiFi.mode() возвращает
+ * false и настройки IP/шлюза/DHCP молча не применяются.
+ *
+ * @param reason Причина запуска (для журнала и диагностики)
+ * @return true если AP работает
+ */
+static bool startAP(const char *reason) {
+  if (isApActive()) {
+    // AP уже работает — не перезапускаем, чтобы не сбрасывать DHCP и клиентов.
+    return true;
+  }
+
+  lastApRestartReason = (reason && reason[0]) ? reason : "unspecified";
+  String apName = makeApName();
+
+  IPAddress localIp(192, 168, 4, 1);
+  IPAddress gateway(192, 168, 4, 1);
+  IPAddress subnet(255, 255, 255, 0);
+  IPAddress dhcpLeaseStart(192, 168, 4, 2);
+
+  // 1) Режим — ДО конфигурации интерфейса.
+  //    В AP-only режиме STA выключена, чтобы сканирования не прерывали AP.
+  WiFi.mode(staSuspended ? WIFI_AP : WIFI_AP_STA);
+  delay(10);
+
+  // 2) Настройки AP (результат проверяем: при ошибке AP стартует на дефолтных).
+  if (!WiFi.softAPConfig(localIp, gateway, subnet, dhcpLeaseStart)) {
+    Serial.println("[WiFi] softAPConfig failed (AP will use defaults)");
+  }
+
+  // 3) Запуск AP.
+  bool ok = WiFi.softAP(apName.c_str());
+  if (!ok) {
+    // Одна повторная попытка после полного сброса режима — иногда помогает
+    // при "залипшем" драйвере после серии смен режима.
+    Serial.println("[WiFi] softAP failed, retrying after mode reset...");
+    WiFi.mode(WIFI_OFF);
+    delay(100);
+    WiFi.mode(staSuspended ? WIFI_AP : WIFI_AP_STA);
+    delay(10);
+    WiFi.softAPConfig(localIp, gateway, subnet, dhcpLeaseStart);
+    ok = WiFi.softAP(apName.c_str());
+  }
+
+  if (!ok) {
+    Serial.printf("[WiFi] softAP failed (reason: %s)\n", lastApRestartReason);
+    apRunning = false;
+    if (!attemptInProgress) {
+      wifiState = WIFI_FAILED;
+    }
+    return false;
+  }
+
+  apRunning = true;
+  lastAPRestartMs = millis();
+  lastAPCheckTime = lastAPRestartMs;
+  apRestartCount++;
+
+  Serial.printf("[WiFi] AP started: %s, IP: %s, reason: %s\n",
+                apName.c_str(),
+                WiFi.softAPIP().toString().c_str(),
+                lastApRestartReason);
+  saveEventLog(LOG_INFO, EVENT_WIFI_AP_STARTED, 0);
+
+  // AP-only режим сохраняет прежнюю семантику WIFI_IDLE для веб-интерфейса.
+  // Во время попыток STA состояние не перетираем.
+  if (!attemptInProgress && WiFi.status() != WL_CONNECTED) {
+    wifiState = WIFI_IDLE;
+  }
+  return true;
+}
+
+/**
+ * @brief Переводит радио в режим «только AP» для стабильной точки доступа.
+ *
+ * В AP+STA одно радио делит время между обслуживанием AP и сканированием/
+ * ассоциацией STA. Если сохранённый роутер недоступен, драйвер сканирует
+ * непрерывно, beacon'ы AP пропадают и клиенты отваливаются. В AP-only режиме
+ * точка доступа работает стабильно; STA повторяется раз в
+ * STA_RETRY_AFTER_SUSPEND_MS или сразу после ввода новых credentials.
+ *
+ * @param reason Причина перехода (для журнала и диагностики)
+ */
+static void enterApOnlyMode(const char *reason) {
+  staSuspended = true;
+  staSuspendedSince = millis();
+  attemptInProgress = false;
+  fallbackApActive = true;
+
+  if (WiFi.getMode() != WIFI_AP) {
+    Serial.println("[WiFi] Switching to AP-only mode (STA suspended)");
+    WiFi.mode(WIFI_AP);
+    delay(10);
+    apRunning = false;
+  }
+
+  startAP(reason);
+}
+
+/**
+ * @brief Проверяет живость AP и восстанавливает её при необходимости.
+ *
+ * Раньше "активность" определялась только по биту WiFi.getMode(), поэтому
+ * упавший AP-интерфейс не обнаруживался и не лечился. Теперь проверяется
+ * реальное состояние (флаг + softAPIP()), а клиенты AP не сбрасываются.
+ */
 static void checkAPHealth() {
   unsigned long now = millis();
   if (now - lastAPCheckTime < AP_CHECK_INTERVAL_MS) {
     return;
   }
   lastAPCheckTime = now;
-  
-  // Проверяем, активна ли точка доступа
-  if (WiFi.getMode() & WIFI_MODE_AP) {
-    // AP должен быть активен, проверяем количество клиентов (опционально)
-    int clients = WiFi.softAPgetStationNum();
-    Serial.printf("[WiFi] AP health check: active, clients=%d, restarts=%u\n", clients, apRestartCount);
-  } else {
-    // AP не активен, но должен быть (если нет STA соединения)
-    if (WiFi.status() != WL_CONNECTED) {
-      Serial.println("[WiFi] AP is not active but should be - restarting...");
-      startAP();
-    }
+
+  if (isApActive()) {
+    Serial.printf("[WiFi] AP health: ok, clients=%d, ip=%s, restarts=%u\n",
+                  WiFi.softAPgetStationNum(),
+                  WiFi.softAPIP().toString().c_str(),
+                  apRestartCount);
+    return;
   }
+
+  // Не трогаем AP, если к ней подключены клиенты — иначе разорвём их сессию.
+  if (WiFi.softAPgetStationNum() > 0) {
+    Serial.println("[WiFi] AP health: clients present, skip restart");
+    return;
+  }
+
+  if (!apRunning) {
+    // AP вообще не запущена — поднимаем сразу (интервал проверки уже выдержан).
+    Serial.println("[WiFi] AP is down - restarting");
+    startAP("health-check-down");
+    return;
+  }
+
+  // Флаг говорит, что AP должна быть, но интерфейс мёртв — троттлинг рестартов.
+  if (lastAPRestartMs != 0 && (now - lastAPRestartMs) < AP_RESTART_MIN_INTERVAL_MS) {
+    Serial.println("[WiFi] AP interface down, restart throttled");
+    return;
+  }
+  Serial.println("[WiFi] AP interface down - restarting");
+  startAP("health-check-interface-down");
 }
+
+// ============================================================================
+// Подключение к внешней сети (STA)
+// ============================================================================
 
 static void startConnectAttempt() {
   if (cachedSsid.length() == 0) {
-    startAP();
+    startAP("no-credentials");
     return;
   }
-  Serial.printf("[WiFi] Starting connect attempt %d to '%s'...\n", attemptCount+1, cachedSsid.c_str());
-  // keep AP running while attempting STA connection; use dual mode
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_AP_STA);
+
+  // Попытка STA возможна только в режиме AP+STA.
+  staSuspended = false;
+
+  Serial.printf("[WiFi] Starting connect attempt %d to '%s'...\n",
+                attemptCount + 1, cachedSsid.c_str());
+
+  // AP должна быть доступна всё время попыток STA (сервисный доступ 192.168.4.1).
+  if (!isApActive()) {
+    startAP("before-sta-connect");
+  }
+
+  // Режим меняем ТОЛЬКО если он ещё не AP_STA: смена режима перезапускает
+  // радио, сносит AP и сбрасывает DHCP-сервер подключённых клиентов.
+  if (WiFi.getMode() != WIFI_AP_STA) {
+    WiFi.mode(WIFI_AP_STA);
+    delay(10);
+    // После смены режима AP-интерфейс пересоздаётся — поднимаем AP заново.
+    apRunning = false;
+    if (!startAP("mode-switch")) {
+      Serial.println("[WiFi] Cannot start AP before STA connect");
+    }
+  }
+
+  // Не вызываем WiFi.disconnect(true): полное отключение STA переводит радио
+  // в другой режим и рвёт AP. WiFi.begin() сам перезапускает STA-подключение.
   WiFi.begin(cachedSsid.c_str(), cachedPass.c_str());
   // Disable WiFi power-save (WIFI_PS_NONE). With WIFI_PS_MIN_MODEM (default) the
   // radio sleeps periodically and drops packets — this aborts TLS handshakes to
@@ -173,22 +351,28 @@ static void registerStaEventHandlers() {
   WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info){
     // info.wifi_sta_disconnected.reason is only valid for disconnect events
     uint8_t r = info.wifi_sta_disconnected.reason;
-    Serial.printf("[WiFi] STA disconnected (reason %d=%s)\n", r, reasonToString(r));
-    // Дополнительная диагностика
-    Serial.printf("[WiFi] RSSI before disconnect: %d\n", WiFi.RSSI());
-    Serial.printf("[WiFi] AP SSID: %s\n", WiFi.SSID().c_str());
-    Serial.printf("[WiFi] BSSID: %s\n", WiFi.BSSIDstr().c_str());
+    // Драйвер может генерировать события часто; подробный лог ограничиваем,
+    // чтобы не засорять Serial при длительном отсутствии роутера.
+    unsigned long nowMs = millis();
+    if (nowMs - lastDisconnectLogMs >= 5000) {
+      lastDisconnectLogMs = nowMs;
+      Serial.printf("[WiFi] STA disconnected (reason %d=%s)\n", r, reasonToString(r));
+      // Дополнительная диагностика
+      Serial.printf("[WiFi] RSSI before disconnect: %d\n", WiFi.RSSI());
+      Serial.printf("[WiFi] AP SSID: %s\n", WiFi.SSID().c_str());
+      Serial.printf("[WiFi] BSSID: %s\n", WiFi.BSSIDstr().c_str());
+    }
     
     // Адаптивный backoff в зависимости от причины отключения
     if (r == 201 || r == 2 || r == 15) {
       // Аутентификация/рукопожатие - серьезная проблема, увеличиваем backoff
       unsigned long newBackoff = currentBackoffMs * 3;
-      currentBackoffMs = (newBackoff < 300000UL) ? newBackoff : 300000UL; // до 5 минут
+      currentBackoffMs = (newBackoff < MAX_WIFI_BACKOFF_MS) ? newBackoff : MAX_WIFI_BACKOFF_MS;
       Serial.printf("[WiFi] Authentication issue, increased backoff to %lu ms\n", currentBackoffMs);
     } else if (r == 200 || r == 202) {
       // Временная проблема (beacon timeout, assoc fail) - умеренный backoff
       unsigned long newBackoff = currentBackoffMs * 2;
-      currentBackoffMs = (newBackoff < 120000UL) ? newBackoff : 120000UL; // до 2 минут
+      currentBackoffMs = (newBackoff < MAX_WIFI_BACKOFF_MS) ? newBackoff : MAX_WIFI_BACKOFF_MS;
       Serial.printf("[WiFi] Temporary issue, increased backoff to %lu ms\n", currentBackoffMs);
     } else {
       // Другие причины - стандартный backoff
@@ -196,9 +380,19 @@ static void registerStaEventHandlers() {
       currentBackoffMs = (newBackoff < MAX_WIFI_BACKOFF_MS) ? newBackoff : MAX_WIFI_BACKOFF_MS;
     }
     
+    // Считаем неудачную попытку. Отключение обычно приходит РАНЬШЕ таймаута,
+    // поэтому без этого счётчик не растёт, attemptCount остаётся 0 и переход
+    // в AP-only режим никогда не наступает.
+    if (attemptInProgress && attemptCount < WIFI_MAX_ATTEMPTS) {
+      attemptCount++;
+      Serial.printf("[WiFi] Attempt %d failed\n", attemptCount);
+    }
+
     // Сбрасываем флаг attemptInProgress чтобы loopWifiManager мог запланировать новую попытку
     attemptInProgress = false;
     lastAttemptEndMs = millis();
+    // Просим loopWifiManager восстановить AP (нельзя вызывать softAP из колбэка)
+    apRecoveryRequested = true;
   }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 }
 
@@ -206,21 +400,36 @@ void initWifiManager() {
   // register one‑time event handlers for STA mode
   registerStaEventHandlers();
 
+  // Отключаем авто-реконнект драйвера: он повторял ассоциацию каждые ~2 с,
+  // непрерывно сканируя эфир и "отбирая" радио у точки доступа.
+  // Переподключением управляет loopWifiManager() по своему расписанию.
+  WiFi.setAutoReconnect(false);
+
   // Load cached credentials using the safe helper so that missing
   // keys do not result in error messages from the Preferences stack.
   cachedSsid = safeGet(PREF_KEY_WIFI_SSID, "");
   cachedPass = safeGet(PREF_KEY_WIFI_PASS, "");
 
+  // AP поднимается сразу и остаётся доступной на 192.168.4.1 всё время работы,
+  // в том числе во время фоновых попыток подключения к внешней сети.
+  startAP("init");
+
   if (cachedSsid.length() > 0) {
     attemptCount = 0;
     currentBackoffMs = 2000;
+    fallbackApActive = false;
     startConnectAttempt();
-  } else {
-    startAP();
   }
 }
 
-// Оптимизация режима Wi-Fi: отключаем AP если STA подключен и нет клиентов
+/**
+ * @brief Политика использования AP.
+ *
+ * По умолчанию AP всегда включена (сервисный доступ 192.168.4.1). Режим
+ * экономии, при котором AP отключается после подключения к роутеру, доступен
+ * через PREF_KEY_AP_ALWAYS_ON = 0 — раньше он был включён жёстко, из-за чего
+ * 192.168.4.1 пропадал через минуту после успешного подключения к Wi-Fi.
+ */
 static void optimizeWiFiMode() {
   static unsigned long lastOptimizeCheck = 0;
   unsigned long now = millis();
@@ -230,12 +439,22 @@ static void optimizeWiFiMode() {
     return;
   }
   lastOptimizeCheck = now;
-  
-  // Если STA подключен и нет клиентов AP, переключаемся в режим STA только
+
+  bool apAlwaysOn = preferences.getBool(PREF_KEY_AP_ALWAYS_ON, DEFAULT_AP_ALWAYS_ON != 0);
+  if (apAlwaysOn) {
+    if (!isApActive()) {
+      Serial.println("[WiFi] AP always-on policy: AP is down, restoring");
+      startAP("always-on-policy");
+    }
+    return;
+  }
+
+  // Режим экономии: отключаем AP если STA подключён и нет клиентов AP
   if (WiFi.status() == WL_CONNECTED && WiFi.softAPgetStationNum() == 0) {
     if (WiFi.getMode() == WIFI_AP_STA) {
       WiFi.mode(WIFI_STA);
-      Serial.println("[WiFi] AP disabled, STA only mode for better stability");
+      apRunning = false;
+      Serial.println("[WiFi] AP disabled by policy (ap_always_on=0), STA only mode");
       saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, 0);
     }
   }
@@ -272,15 +491,39 @@ static void monitorWiFiSignal() {
 void loopWifiManager() {
   // called frequently from main loop
   unsigned long now = millis();
-  
+
+  // 0) Восстановление AP, запрошенное из обработчика событий Wi-Fi
+  if (apRecoveryRequested) {
+    apRecoveryRequested = false;
+    if (!isApActive()) {
+      startAP("sta-disconnected");
+    }
+  }
+
   // Проверяем здоровье точки доступа
   checkAPHealth();
   
-  // Оптимизация режима Wi-Fi (отключение AP при необходимости)
+  // Политика использования AP (по умолчанию AP всегда включена)
   optimizeWiFiMode();
   
   // Мониторинг качества сигнала
   monitorWiFiSignal();
+
+  // STA приостановлена: радио работает только в режиме AP (стабильный 192.168.4.1).
+  // Раз в STA_RETRY_AFTER_SUSPEND_MS даём одну контролируемую попытку подключения.
+  if (staSuspended) {
+    if (now - staSuspendedSince >= STA_RETRY_AFTER_SUSPEND_MS) {
+      Serial.println("[WiFi] AP-only: periodic STA retry window");
+      staSuspended = false;
+      attemptCount = 0;
+      currentBackoffMs = 2000;
+      fallbackApActive = false;
+      lastAttemptEndMs = now;
+      startConnectAttempt();
+    } else {
+      return;
+    }
+  }
   
   if (attemptInProgress) {
     if (WiFi.status() == WL_CONNECTED) {
@@ -291,6 +534,7 @@ void loopWifiManager() {
       attemptInProgress = false;
       attemptCount = 0; // reset
       currentBackoffMs = 2000;
+      fallbackApActive = false;
       // update lastAttemptEndMs so we don't immediately schedule a new attempt
       lastAttemptEndMs = now;
       return;
@@ -300,28 +544,39 @@ void loopWifiManager() {
       Serial.printf("[WiFi] status after timeout: %d\n", WiFi.status());
       scheduleNextAttempt();
     }
-  } else {
-    // not in progress - check if we need to schedule next attempt
-    // If already connected, keep wifiState and do not start new attempts
-    if (WiFi.status() == WL_CONNECTED) {
-      wifiState = WIFI_CONNECTED;
-      attemptInProgress = false;
-      attemptCount = 0;
-      currentBackoffMs = 2000;
-      lastAttemptEndMs = now;
-      return;
-    }
+    return;
+  }
 
-    if (cachedSsid.length() > 0 && (attemptCount < WIFI_MAX_ATTEMPTS)) {
-      if (now - lastAttemptEndMs >= currentBackoffMs) {
-        Serial.printf("[WiFi] Scheduling next connect attempt (attempt %d)\n", attemptCount+1);
-        startConnectAttempt();
-      }
-    } else if (cachedSsid.length() > 0 && attemptCount >= WIFI_MAX_ATTEMPTS) {
-      // give up and start AP
-      Serial.println("[WiFi] Max attempts reached, starting AP");
-      startAP();
+  // not in progress - check if we need to schedule next attempt
+  // If already connected, keep wifiState and do not start new attempts
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiState = WIFI_CONNECTED;
+    attemptCount = 0;
+    currentBackoffMs = 2000;
+    lastAttemptEndMs = now;
+    fallbackApActive = false;
+    return;
+  }
+
+  // Нет сохранённых credentials — работает только AP, попытки STA не нужны.
+  if (cachedSsid.length() == 0) {
+    return;
+  }
+
+  if (attemptCount < WIFI_MAX_ATTEMPTS) {
+    if (now - lastAttemptEndMs >= currentBackoffMs) {
+      Serial.printf("[WiFi] Scheduling next connect attempt (attempt %d)\n", attemptCount + 1);
+      startConnectAttempt();
     }
+    return;
+  }
+
+  // Попытки исчерпаны: переводим радио в AP-only (STA выключена), чтобы
+  // сканирования не прерывали beacon'ы точки доступа. Переход выполняется
+  // РОВНО ОДИН РАЗ, а не на каждой итерации цикла.
+  if (!fallbackApActive) {
+    Serial.println("[WiFi] Max attempts reached, switching to AP-only mode");
+    enterApOnlyMode("max-attempts-reached");
   }
 }
 
@@ -333,6 +588,10 @@ void wifi_setCredentials(const String &ssid, const String &pass) {
   cachedPass = pass;
   attemptCount = 0;
   currentBackoffMs = 2000;
+  attemptInProgress = false;
+  fallbackApActive = false;
+  apRecoveryRequested = false;
+  staSuspended = false;
   startConnectAttempt();
   saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, 0);
 }
@@ -344,14 +603,31 @@ void wifi_clearCredentials() {
   cachedPass = "";
   attemptCount = 0;
   currentBackoffMs = 2000;
-  startAP();
+  attemptInProgress = false;
+  fallbackApActive = false;
+  apRecoveryRequested = false;
+  lastAttemptEndMs = millis();
+  // Без credentials STA не нужна — работаем в стабильном AP-only режиме.
+  enterApOnlyMode("credentials-cleared");
   saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, 0);
 }
 
 WifiState wifi_getState() { return wifiState; }
 String wifi_getSSID() { return cachedSsid; }
 int wifi_getAttemptCount() { return attemptCount; }
-String wifi_getIP() { return (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : WiFi.softAPIP().toString(); }
+
+String wifi_getIP() {
+  if (WiFi.status() == WL_CONNECTED && (uint32_t)WiFi.localIP() != 0) {
+    return WiFi.localIP().toString();
+  }
+  if (isApActive()) {
+    return WiFi.softAPIP().toString();
+  }
+  return "0.0.0.0";
+}
+
+bool wifi_isAPActive() { return isApActive(); }
+String wifi_getAPIP() { return WiFi.softAPIP().toString(); }
 
 bool wifi_needsNTPSync() {
   return needsNTPSync;
@@ -372,7 +648,11 @@ String wifi_getStats() {
     case WIFI_FAILED: stats += "FAILED"; break;
   }
   stats += ", Attempts: " + String(attemptCount);
+  stats += ", AP running: " + String(isApActive() ? "yes" : "no");
+  stats += ", STA suspended: " + String(staSuspended ? "yes" : "no");
+  stats += ", AP IP: " + WiFi.softAPIP().toString();
   stats += ", AP restarts: " + String(apRestartCount);
+  stats += ", Last AP restart: " + String(lastApRestartReason);
   stats += ", RSSI: " + String(WiFi.RSSI());
   stats += ", Clients: " + String(WiFi.softAPgetStationNum());
   return stats;
@@ -385,6 +665,8 @@ String wifi_getDetailedInfo() {
   wifi_mode_t mode = WiFi.getMode();
   if (mode & WIFI_MODE_AP) info += "AP ";
   if (mode & WIFI_MODE_STA) info += "STA ";
+  info += "\nAP running: ";
+  info += isApActive() ? "yes" : "no";
   
   if (WiFi.status() == WL_CONNECTED) {
     info += "\nSTA IP: " + WiFi.localIP().toString();
@@ -397,6 +679,8 @@ String wifi_getDetailedInfo() {
   info += "\nAP IP: " + WiFi.softAPIP().toString();
   info += "\nAP Clients: " + String(WiFi.softAPgetStationNum());
   info += "\nAP SSID: " + makeApName();
+  info += "\nAP restarts: " + String(apRestartCount);
+  info += "\nLast AP restart reason: " + String(lastApRestartReason);
   
   return info;
 }

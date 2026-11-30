@@ -7,12 +7,12 @@
 ## 🏠 Корневые документы
 
 - **[README.md](README.md)** — единый канонический обзор проекта (русский): возможности, быстрый старт, структура, настройка
-- **[CHANGELOG.md](CHANGELOG.md)** — история изменений (v1.3.6 → v1.0.0)
+- **[CHANGELOG.md](CHANGELOG.md)** — история изменений (v1.4.0 → v1.0.0)
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — архитектура системы и статус компонентов
 - **[VERSIONING.md](VERSIONING.md)** — управление версиями и соглашение о коммитах
 - **[NTP_SYNC_IMPLEMENTATION.md](NTP_SYNC_IMPLEMENTATION.md)** — синхронизация времени через NTP
 - **[LICENSE](LICENSE)** — лицензия MIT
-- **[VERSION](VERSION)** — текущая версия (1.3.5)
+- **[VERSION](VERSION)** — текущая версия (1.4.0)
 
 ---
 
@@ -29,6 +29,7 @@
 ## 📚 Справочники (docs/)
 
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — архитектура и компоненты системы
+- **[docs/POWER_LOSS_RECOVERY_RU.md](docs/POWER_LOSS_RECOVERY_RU.md)** — восстановление режима после пропажи питания (v1.4.0)
 - **[docs/SD_INTEGRATION.md](docs/SD_INTEGRATION.md)** — интеграция SD-карты
 - **[docs/NOTIFICATIONS_SETUP_RU.md](docs/NOTIFICATIONS_SETUP_RU.md)** — настройка уведомлений (Telegram / MAX / SMS)
 - **[docs/PRODUCTION_RELEASE_CHECKLIST.md](docs/PRODUCTION_RELEASE_CHECKLIST.md)** — pre-release чек-лист
@@ -92,7 +93,7 @@
 
 ---
 
-## 💾 Версия: 1.3.5
+## 💾 Версия: 1.4.0
 
 - **Статус:** ✅ Финализирован
 - **Стек:** ESP32 (C++/PlatformIO) + Node.js/Express + React Native/Expo
