@@ -13,6 +13,8 @@
 #include "relay_control.h"
 #include "display.h"
 #include "esp_system.h"
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 // helper for language selection
 static bool langInitialized = false;
@@ -45,6 +47,7 @@ static const char* tr(const char *en, const char *ru) {
 
 #include <SPI.h>
 #include <SD.h>
+#include <LittleFS.h>
 
 // ============ FORWARD DECLARATIONS ============
 extern const char* getResetReason();
@@ -111,8 +114,26 @@ void checkAndRecoverI2C() {
 // flag set by initSD and used elsewhere (status reporting etc)
 bool sdPresent = false;
 
-// spinlock used to serialize access to SD/SPIFFS from different tasks
-portMUX_TYPE sdMux = portMUX_INITIALIZER_UNLOCKED;
+// Рекурсивный мьютекс для сериализации доступа к SD/SPI из разных задач.
+// ВАЖНО: именно мьютекс, а не spinlock — операции SPI медленные, и держать
+// portENTER_CRITICAL (отключающий прерывания) вокруг них нельзя.
+static SemaphoreHandle_t sdMutex = nullptr;
+
+void sdLockInit() {
+  if (!sdMutex) {
+    sdMutex = xSemaphoreCreateRecursiveMutex();
+  }
+}
+
+bool sdLock(uint32_t timeoutMs) {
+  if (!sdMutex) sdLockInit();
+  if (!sdMutex) return false;
+  return xSemaphoreTakeRecursive(sdMutex, pdMS_TO_TICKS(timeoutMs)) == pdTRUE;
+}
+
+void sdUnlock() {
+  if (sdMutex) xSemaphoreGiveRecursive(sdMutex);
+}
 
 // keep a persistent SPIClass for SD operations; local instances can be destroyed
 // by leaving the function, which would leave SD library holding a pointer to
@@ -121,7 +142,8 @@ static SPIClass sdSPI(VSPI);
 
 bool initSD() {
   Serial.println(tr("[SD] Initialization (SPI)...", "[SD] Инициализация (SPI)..."));
-  // nothing needed for spinlock; sdMux already statically initialized
+  sdLockInit();  // мьютекс SD должен существовать до старта сетевых задач
+  SdLockGuard _sd;
   sdSPI.begin(SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
   if (!SD.begin(SD_CS_PIN, sdSPI)) {
     Serial.println(tr("[SD] mount failed (no card or wiring)", "[SD] монтаж не удался (нет карты или проводка)"));
@@ -154,19 +176,49 @@ bool initSD() {
   return sdPresent;
 }
 
+// Рекурсивно удаляет файл или каталог на SD (используется formatSDCard).
+static bool removeSdEntryRecursive(const String& path) {
+  File f = SD.open(path);
+  if (!f) return false;
+  if (f.isDirectory()) {
+    File child = f.openNextFile();
+    while (child) {
+      String cname = String(child.name());
+      String cpath;
+      if (cname.startsWith("/")) {
+        cpath = cname;
+      } else {
+        cpath = path;
+        if (!cpath.endsWith("/")) cpath += "/";
+        cpath += cname;
+      }
+      child.close();
+      removeSdEntryRecursive(cpath);
+      child = f.openNextFile();
+    }
+    f.close();
+    return SD.rmdir(path);
+  }
+  f.close();
+  return SD.remove(path);
+}
+
 /// Форматирует смонтированную SD карту.
 bool formatSDCard() {
   if (!sdPresent) return false;
-  // naive format: delete every file/dir under root
+  SdLockGuard _sd;
+  // Рекурсивно удаляем всё содержимое корня (включая каталог /logs).
   File root = SD.open("/");
   if (!root) return false;
   bool success = true;
   File file = root.openNextFile();
   while (file) {
     String name = String(file.name());
+    String full = name;
+    if (!full.startsWith("/")) full = "/" + name;
     file.close();
-    if (!SD.remove(name)) {
-      Serial.printf(tr("[SD] failed to remove %s\n", "[SD] не удалось удалить %s\n"), name.c_str());
+    if (!removeSdEntryRecursive(full)) {
+      Serial.printf(tr("[SD] failed to remove %s\n", "[SD] не удалось удалить %s\n"), full.c_str());
       success = false;
     }
     file = root.openNextFile();
@@ -175,6 +227,22 @@ bool formatSDCard() {
   if (success) Serial.println(tr("[SD] format (delete) successful", "[SD] форматирование (удаление) успешно"));
   else Serial.println(tr("[SD] format (delete) had errors", "[SD] форматирование (удаление) с ошибками"));
   return success;
+}
+
+/// Свободное место на SD-карте в байтах (0, если карта недоступна).
+uint32_t getSdFreeBytes() {
+  if (!sdPresent) return 0;
+  SdLockGuard _sd;
+  uint32_t total = SD.totalBytes();
+  uint32_t used = SD.usedBytes();
+  return (total > used) ? (total - used) : 0;
+}
+
+/// Общий объём SD-карты в байтах (0, если карта недоступна).
+uint32_t getSdTotalBytes() {
+  if (!sdPresent) return 0;
+  SdLockGuard _sd;
+  return SD.totalBytes();
 }
 
 /// Выполняет диагностику системы при загрузке
@@ -194,7 +262,48 @@ void migrateUiToSd() {
 
   const char *files[] = {"/index.html", "/logfilter.html"};
   for (auto path : files) {
-// removed SPIFFS-specific code
+    if (!LittleFS.exists(path)) {
+      Serial.printf("[SD] migrateUiToSd: %s not found in LittleFS\n", path);
+      continue;
+    }
+    File src = LittleFS.open(path, "r");
+    if (!src) {
+      Serial.printf("[SD] migrateUiToSd: cannot open %s in LittleFS\n", path);
+      continue;
+    }
+    size_t srcSize = src.size();
+
+    // Пропускаем копирование, если на SD уже есть файл того же размера.
+    if (SD.exists(path)) {
+      File dst = SD.open(path, "r");
+      if (dst) {
+        size_t dstSize = dst.size();
+        dst.close();
+        if (dstSize == srcSize) {
+          src.close();
+          Serial.printf("[SD] migrateUiToSd: %s up to date (%u bytes)\n",
+                        path, (unsigned)srcSize);
+          continue;
+        }
+      }
+    }
+
+    File dst = SD.open(path, FILE_WRITE);
+    if (!dst) {
+      src.close();
+      Serial.printf("[SD] migrateUiToSd: cannot write %s\n", path);
+      continue;
+    }
+    uint8_t buf[256];
+    size_t n;
+    bool ok = true;
+    while ((n = src.read(buf, sizeof(buf))) > 0) {
+      if (dst.write(buf, n) != n) { ok = false; break; }
+    }
+    dst.close();
+    src.close();
+    Serial.printf("[SD] migrateUiToSd: %s %s (%u bytes)\n",
+                  ok ? "copied" : "FAILED to copy", path, (unsigned)srcSize);
   }
 }
 

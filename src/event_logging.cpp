@@ -45,6 +45,7 @@ static const char* getLogSourceString(LogSource src);
 /// Инициализирует файловую систему SPIFFS
 // attempt to convert any old binary-format log file to new text format
 void migrateOldBinaryLog() {
+    SdLockGuard _sd;
     const char *path = "/events.log";
     // pick filesystem based on card presence
     File f;
@@ -104,6 +105,56 @@ void initSPIFFS() {
 // removed SPIFFS-specific code
 }
 
+
+// ============ БУФЕРИЗОВАННАЯ ЗАПИСЬ ЖУРНАЛА НА SD ============
+// Строки копятся в ОЗУ и сбрасываются на карту пакетом (по порогу объёма или
+// по таймауту). Это снижает число операций open/write/close и износ карты.
+static const size_t SD_LOG_FLUSH_BYTES = 1024;               // порог объёма буфера
+static const unsigned long SD_LOG_FLUSH_INTERVAL_MS = 5000;  // порог по времени
+static String sdLogBuffer;                                   // накопленные строки
+static unsigned long sdLogLastFlushMs = 0;                   // время последнего сброса
+static int sdLogWriteErrors = 0;                             // счётчик ошибок подряд
+static const int SD_LOG_MAX_ERRORS = 3;                      // после — отключаем SD
+
+/// Сброс буфера на SD. force=true — писать немедленно, иначе только при
+/// переполнении буфера или истечении интервала. Безопасен при повторном
+/// захвате SD-мьютекса (рекурсивный).
+void flushEventLogsToSD(bool force) {
+  if (sdLogBuffer.length() == 0) return;
+  if (!force) {
+    bool dueByTime = (millis() - sdLogLastFlushMs) >= SD_LOG_FLUSH_INTERVAL_MS;
+    if (!dueByTime && sdLogBuffer.length() < SD_LOG_FLUSH_BYTES) return;
+  }
+  SdLockGuard _sd;
+  extern bool sdPresent;
+  if (!sdPresent) { sdLogBuffer = ""; return; }
+
+  bool ok = false;
+  File f = SD.open("/events.log", FILE_APPEND);
+  if (f) {
+    size_t n = f.write((const uint8_t*)sdLogBuffer.c_str(), sdLogBuffer.length());
+    f.close();
+    if (n == sdLogBuffer.length()) {
+      ok = true;
+    } else {
+      sdLogWriteErrors++;
+      Serial.printf("[ERROR] Partial flush to SD (err %d)\n", sdLogWriteErrors);
+    }
+  } else {
+    sdLogWriteErrors++;
+    Serial.printf("[ERROR] Failed to open SD for flush (err %d)\n", sdLogWriteErrors);
+  }
+
+  if (ok) {
+    sdLogBuffer = "";
+    sdLogWriteErrors = 0;
+    sdLogLastFlushMs = millis();
+  } else if (sdLogWriteErrors >= SD_LOG_MAX_ERRORS) {
+    sdPresent = false;
+    sdLogBuffer = "";
+    Serial.println("[SD] too many errors, disabling SD");
+  }
+}
 
 // ============ СОХРАНЕНИЕ СОБЫТИЙ ============
 
@@ -188,6 +239,7 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
   #endif
 
   if (shouldWrite) {
+    SdLockGuard _sd;  // сериализуем доступ к SD/SPI
     // dedupe: same event within same minute?
     if (entry.eventType == lastPersisted.eventType &&
         entry.eventParam == lastPersisted.eventParam &&
@@ -202,15 +254,13 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
       return; // skip writing duplicate
     }
 
-    // if we had repeats, write a summary line first
+    // if we had repeats, append a summary line to the SD buffer first
     if (repeatCount > 0) {
       char rpt[100];
       int rlen = snprintf(rpt, sizeof(rpt), "(previous event repeated %u times)\n", repeatCount);
       if (logsOnSD()) {
-        File f = SD.open("/events.log", FILE_APPEND);
-        if (f) { f.write((uint8_t*)rpt, rlen); f.close(); }
-      } else {
-// removed SPIFFS-specific code
+        sdLogBuffer.concat(rpt, rlen);
+        if (sdLogBuffer.length() >= SD_LOG_FLUSH_BYTES) flushEventLogsToSD(true);
       }
       repeatCount = 0;
     }
@@ -237,30 +287,13 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
     }
     bool written = false;
     if (logsOnSD()) {
-      // allow a few intermittent SD write failures before giving up
-      static int sdWriteErrors = 0;
-      const int MAX_SD_ERRORS = 3;
-
-      File f = SD.open("/events.log", FILE_APPEND);
-      if (f) {
-        if (f.write((uint8_t*)buf, len) == len) {
-          written = true;
-          sdWriteErrors = 0;       // reset counter on success
-        } else {
-          sdWriteErrors++;
-          Serial.printf("[ERROR] Partial write event %d to SD (err %d)\n", eventType, sdWriteErrors);
-        }
-        f.close();
-      } else {
-        sdWriteErrors++;
-        Serial.printf("[ERROR] Failed to open SD for event %d (err %d)\n", eventType, sdWriteErrors);
+      // Батчевая запись: строка копится в ОЗУ и сбрасывается пакетом.
+      // Периодический сброс по таймауту выполняет flushEventLogsToSD() из loop().
+      sdLogBuffer.concat(buf, len);
+      if (sdLogBuffer.length() >= SD_LOG_FLUSH_BYTES) {
+        flushEventLogsToSD(true);   // рекурсивный SD-мьютекс — безопасно
       }
-
-      if (!written && sdWriteErrors >= MAX_SD_ERRORS) {
-        extern bool sdPresent;
-        sdPresent = false;
-        Serial.println("[SD] too many errors, disabling SD");
-      }
+      written = true;
     }
     if (!written) {
       // SPIFFS support dropped: nothing more we can do
@@ -274,6 +307,7 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
 
 /// Сохраняет журнал статистики WDT
 void saveWDTStats() {
+  SdLockGuard _sd;
   extern WDTStats wdtStats;
   
   if (logsOnSD()) {
@@ -320,6 +354,7 @@ static bool parseLogLine(const String &line, EventLog &out) {
 }
 
 void loadEventLogs() {
+  SdLockGuard _sd;
   extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
   extern uint8_t eventLogIndex;
   
@@ -358,6 +393,7 @@ static bool copyFileToSD(const char* spiffsPath, const char* sdPath) {
 
 /// Экспортирует весь лог событий из SPIFFS на SD и очищает SPIFFS-файл.
 bool exportLogsToSD() {
+  SdLockGuard _sd;
   // Robustly archive the current text log to a dated file on SD card
   WDT_RESET();
   extern bool sdPresent;
@@ -367,16 +403,30 @@ bool exportLogsToSD() {
   }
   extern RTC_DS3231 rtc;
   DateTime now = rtc.now();
-  char archiveName[64];
-  // place archives under /logs directory
-  snprintf(archiveName, sizeof(archiveName), "/logs/events-%04d%02d%02d.log",
-           now.year(), now.month(), now.day());
+  char archiveName[80];
+  // place archives under /logs directory with unique name (date + time)
+  snprintf(archiveName, sizeof(archiveName), "/logs/events-%04d%02d%02d-%02d%02d%02d.log",
+           now.year(), now.month(), now.day(), now.hour(), now.minute(), now.second());
 
   if (logsOnSD()) {
+    // сначала сбрасываем буферизованные строки, чтобы архив был полным
+    flushEventLogsToSD(true);
+
     // ensure archive directory exists
     if (!SD.exists("/logs")) {
       SD.mkdir("/logs");
     }
+
+    // не перезаписываем существующий архив — подбираем уникальное имя
+    if (SD.exists(archiveName)) {
+      for (int suffix = 1; suffix < 1000 && SD.exists(archiveName); ++suffix) {
+        snprintf(archiveName, sizeof(archiveName),
+                 "/logs/events-%04d%02d%02d-%02d%02d%02d-%d.log",
+                 now.year(), now.month(), now.day(),
+                 now.hour(), now.minute(), now.second(), suffix);
+      }
+    }
+
     // open source log; if missing, just recreate an empty one and succeed
     File src = SD.open("/events.log", FILE_READ);
     if (!src) {
@@ -385,9 +435,16 @@ bool exportLogsToSD() {
       return true;
     }
 
-    // remove any existing archive (could alternatively add a suffix)
-    if (SD.exists(archiveName)) {
-      SD.remove(archiveName);
+    // Проверка свободного места: не начинаем копирование при нехватке места
+    {
+      uint32_t freeBytes = getSdFreeBytes();
+      size_t needed = src.size();
+      if (freeBytes != 0 && freeBytes < needed + 4096) {
+        Serial.printf("[SD] exportLogsToSD: not enough space (free=%u, need=%u)\n",
+                      (unsigned)freeBytes, (unsigned)needed);
+        src.close();
+        return false;
+      }
     }
 
     File dst = SD.open(archiveName, FILE_WRITE);
@@ -412,6 +469,7 @@ bool exportLogsToSD() {
     // clear the live log by recreating it empty
     File f = SD.open("/events.log", FILE_WRITE);
     if (f) f.close();
+    sdLogBuffer = "";   // буфер уже сброшен, файл пересоздан пустым
 
     Serial.printf("[SD] exportLogsToSD -> ok, target=%s\n", archiveName);
     return true;
@@ -423,6 +481,7 @@ bool exportLogsToSD() {
 
 /// Загружает статистику WDT из хранилища (SD или SPIFFS)
 void loadWDTStats() {
+  SdLockGuard _sd;
   extern WDTStats wdtStats;
   
   if (logsOnSD()) {
@@ -442,6 +501,7 @@ void loadWDTStats() {
 
 /// Удаляет все события из журнала
 void clearEventLogs() {
+  SdLockGuard _sd;
   extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
   extern uint8_t eventLogIndex;
   
@@ -452,12 +512,13 @@ void clearEventLogs() {
     SD.remove("/events.log");
     File f = SD.open("/events.log", "w");
     if (f) f.close();
-// removed SPIFFS-specific code
+    sdLogBuffer = "";   // сбрасываем буфер, файл пересоздан пустым
   }
 }
 
 /// Удаляет старые события (старше N дней)
 void deleteOldEventLogs(uint32_t maxAgeSeconds) {
+  SdLockGuard _sd;
   extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
   extern uint8_t eventLogIndex;
   extern RTC_DS3231 rtc;
@@ -510,8 +571,7 @@ void deleteOldEventLogs(uint32_t maxAgeSeconds) {
       }
       f.close();
     }
-  } else {
-// removed SPIFFS-specific code
+    sdLogBuffer = "";   // файл перезаписан из ОЗУ-буфера
   }
 }
 
@@ -528,9 +588,51 @@ int getEventLogCount() {
   return count;
 }
 
+/// Удаляет устаревшие архивы журнала в указанном каталоге SD.
+/// Поддерживает имена events-YYYYMMDD.log и events-YYYYMMDD-HHMMSS[-N].log.
+static void pruneArchiveDir(const char* dir, uint32_t maxAgeSeconds) {
+  File root = SD.open(dir);
+  if (!root) return;
+  File file = root.openNextFile();
+  while (file) {
+    if (!file.isDirectory()) {
+      String name = String(file.name());
+      // basename (на случай, если name содержит полный путь)
+      String base = name;
+      int slash = base.lastIndexOf('/');
+      if (slash >= 0) base = base.substring(slash + 1);
+      if (base.startsWith("events-") && base.endsWith(".log")) {
+        int y = 0, m = 0, d = 0;
+        if (sscanf(base.c_str(), "events-%4d%2d%2d", &y, &m, &d) == 3) {
+          extern RTC_DS3231 rtc;
+          DateTime now = rtc.now();
+          DateTime dt(y, m, d, 0, 0, 0);
+          if (now.unixtime() >= dt.unixtime()) {
+            uint32_t age = now.unixtime() - dt.unixtime();
+            if (age > maxAgeSeconds) {
+              String full = name;
+              if (!full.startsWith("/")) {
+                full = String(dir);
+                if (!full.endsWith("/")) full += "/";
+                full += base;
+              }
+              SD.remove(full);
+              Serial.printf("[SD] pruned archive %s\n", full.c_str());
+            }
+          }
+        }
+      }
+    }
+    file.close();
+    file = root.openNextFile();
+  }
+  root.close();
+}
+
 /// Приводит RAM и файлы в соответствие, удаляя события старше указанного возраста.
 /// Архивные файлы на SD также очищаются.
 void pruneEventLogs(uint32_t maxAgeSeconds) {
+  SdLockGuard _sd;
   // сначала RAM
   deleteOldEventLogs(maxAgeSeconds);
   int total = getEventLogCount();
@@ -550,30 +652,10 @@ void pruneEventLogs(uint32_t maxAgeSeconds) {
       }
       f.close();
     }
-    // prune archives
-    File root = SD.open("/");
-    if (root) {
-      File file = root.openNextFile();
-      while (file) {
-        String name = String(file.name());
-        if (name.startsWith("/events-") && name.endsWith(".log")) {
-          int y,m,d;
-          if (sscanf(name.c_str(), "/events-%4d%2d%2d.log", &y, &m, &d) == 3) {
-            extern RTC_DS3231 rtc;
-            DateTime now = rtc.now();
-            DateTime dt(y,m,d,0,0,0);
-            uint32_t age = now.unixtime() - dt.unixtime();
-            if (age > maxAgeSeconds) {
-              SD.remove(name);
-            }
-          }
-        }
-        file.close();
-        file = root.openNextFile();
-      }
-      root.close();
-    }
-// removed SPIFFS-specific code
+    sdLogBuffer = "";   // файл перезаписан из ОЗУ-буфера
+    // prune archives in both root and /logs (names: events-YYYYMMDD[-HHMMSS].log)
+    pruneArchiveDir("/", maxAgeSeconds);
+    pruneArchiveDir("/logs", maxAgeSeconds);
   }
 }
 
@@ -651,6 +733,76 @@ void streamEventsAsText(Print& output) {
   if (!anyWritten) {
     output.print("(no events)\n");
   }
+}
+
+// ============ ПОТОЧНЫЙ ГЕНЕРАТОР ТЕКСТА ЖУРНАЛА (chunked) ============
+
+EventLogTextStreamer::EventLogTextStreamer(int maxEvents)
+    : maxEvents_(maxEvents), total_(0), start_(0), next_(0),
+      initialized_(false), wroteAny_(false), lineLen_(0), linePos_(0) {}
+
+void EventLogTextStreamer::initIfNeeded() {
+  if (initialized_) return;
+  initialized_ = true;
+  extern uint8_t eventLogIndex;
+  total_ = getEventLogCount();
+  // Старейший элемент кольцевого буфера
+  start_ = (total_ < EVENT_LOG_BUFFER_SIZE) ? 0 : eventLogIndex;
+  int first = 0;
+  if (maxEvents_ > 0 && total_ > maxEvents_) {
+    first = total_ - maxEvents_;  // отдаём только последние maxEvents_ событий
+  }
+  next_ = first;
+  lineLen_ = 0;
+  linePos_ = 0;
+}
+
+size_t EventLogTextStreamer::fill(uint8_t* buffer, size_t maxLen) {
+  extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
+  initIfNeeded();
+
+  size_t written = 0;
+  while (written < maxLen) {
+    if (linePos_ >= lineLen_) {
+      // Нужно сформировать следующую строку
+      if (next_ < total_) {
+        int idx = (start_ + next_) % EVENT_LOG_BUFFER_SIZE;
+        EventLog& e = eventLogs[idx];
+        next_++;
+        if (e.eventType == 0) continue;  // пропускаем пустые слоты
+        char desc[80];
+        getEventTypeLong(e.level, e.eventType, e.eventParam, desc, sizeof(desc));
+        lineLen_ = snprintf(line_, sizeof(line_),
+            "%02d.%02d.%04d %02d:%02d - type:%02d param:%u lvl:%d - %s\n",
+            e.day, e.month, e.year, e.hour, e.minute,
+            e.eventType, e.eventParam, (int)e.level, desc);
+        // snprintf возвращает длину, которая БЫЛА БЫ записана; обрезаем по факту
+        if (lineLen_ < 0) lineLen_ = 0;
+        if (lineLen_ > (int)sizeof(line_) - 1) lineLen_ = (int)sizeof(line_) - 1;
+        linePos_ = 0;
+        wroteAny_ = true;
+      } else if (!wroteAny_) {
+        const char* none = "(no events)\n";
+        size_t n = strlen(none);
+        if (n > sizeof(line_)) n = sizeof(line_);
+        memcpy(line_, none, n);
+        lineLen_ = (int)n;
+        linePos_ = 0;
+        wroteAny_ = true;
+      } else {
+        break;  // данные закончились
+      }
+    }
+
+    size_t avail = (size_t)(lineLen_ - linePos_);
+    size_t room = maxLen - written;
+    size_t n = (avail < room) ? avail : room;
+    if (n == 0) break;
+    memcpy(buffer + written, line_ + linePos_, n);
+    linePos_ += (int)n;
+    written += n;
+  }
+  return written;
 }
 
 /// Получает количество событий (обертка для совместимости)

@@ -36,7 +36,10 @@ MQTT topic contract for current firmware:
 - State: watersystem/state
 - Presence: watersystem/status
 - Commands: watersystem/cmd/<target>
-- Supported targets: pump1, pump2, aeration, ozone, filter, backwash
+- Supported targets: pump1, pump2, aeration, ozone, filter, backwash,
+  set_mode (manual/auto), reset_emergency, getlogs, restart_cycle
+- `restart_cycle` принудительно перезапускает автоматику с начала цикла
+  (только в автоматическом режиме и вне аварии; payload игнорируется)
 
 Notes:
 - MQTT broker is available on tcp://localhost:1883 (in compose -> mosquitto)

@@ -74,8 +74,9 @@ enum MenuItem {
   mkSetNightModeStart = 26,
   mkSetNightModeEnd = 27,
   mkToggleNightMode = 28,
-  mkResetSettings = 29,
+  mkResetSettings = 29,        ///< Устарел: заменён на mkRestartAutoCycle
   mkEXIT = 30,
+  mkRestartAutoCycle = 31,     ///< Принудительный рестарт автоматики с начала цикла
   
   // Инженерное меню (требует пароль)
   mkEngineerMenu = 300,
@@ -163,10 +164,10 @@ struct SystemFlags {
   uint8_t manualMode : 1;             ///< 1 = ручной режим, 0 = автоматический режим
   uint8_t backwashDryRunError : 1;    ///< Ошибка сухого хода при обратной промывке
   uint8_t waterTreated : 1;           ///< 1 = вода в баке 1 прошла полную обработку (settling завершён)
-  uint8_t reserved_flags5 : 1;
-  uint8_t reserved_flags6 : 1;
-  uint8_t reserved_flags7 : 1;
-  uint8_t reserved_flags8 : 1;
+  uint8_t restartCycleRequested : 1;  ///< Запрос рестарта цикла из Web/MQTT (обрабатывает главный цикл)
+  uint8_t resetEmergencyRequested : 1;  ///< Запрос сброса аварии из Web/MQTT (обрабатывает главный цикл)
+  uint8_t exportLogsRequested : 1;      ///< Запрос экспорта логов на SD из Web (обрабатывает главный цикл)
+  uint8_t pruneLogsRequested : 1;       ///< Запрос очистки старых логов из Web (обрабатывает главный цикл)
   
   // Байт 4: состояния реле (битовая маска)
   uint8_t relayStates;  ///< Состояния всех 6 реле (биты 0-5)

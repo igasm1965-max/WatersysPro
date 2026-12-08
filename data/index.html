@@ -896,6 +896,7 @@
                 <div class="mode-switch">
                   <button id="modeManualBtn" class="btn-soft btn-sm" onclick="setMode('manual')">Ручной</button>
                   <button id="modeAutoBtn" class="btn-soft btn-sm" onclick="setMode('auto')">Автомат</button>
+                  <button id="restartCycleBtn" class="btn-soft btn-sm" onclick="restartCycle()">Рестарт цикла</button>
                 </div>
                 <div id="modeStatus" class="hint-text">Режим: неизвестен</div>
                 <div id="modeLockHint" class="hint-text"></div>
@@ -1361,9 +1362,23 @@
           emEl.classList.remove('active');
         }
       }
-      // SD card indicator
+      // SD card indicator (сохраняем разметку «огонька», меняем класс и текст)
       const sdEl = document.getElementById('sdIndicator');
-      if (sdEl) sdEl.innerText = 'SD card: ' + (j.sd ? 'present' : 'absent');
+      if (sdEl) {
+        const sdOk = !!j.sd;
+        const sdDot = sdEl.querySelector('.status-dot');
+        if (sdDot) sdDot.className = 'status-dot ' + (sdOk ? 'sd-ok' : 'sd-missing');
+        let sdText = 'SD card: ' + (sdOk ? 'present' : 'absent');
+        if (sdOk && typeof j.sd_free === 'number' && j.sd_free > 0) {
+          sdText += ' (' + Math.round(j.sd_free / 1048576) + ' MB free)';
+        }
+        const lastNode = sdEl.lastChild;
+        if (lastNode && lastNode.nodeType === 3) {
+          lastNode.nodeValue = ' ' + sdText;
+        } else {
+          sdEl.appendChild(document.createTextNode(' ' + sdText));
+        }
+      }
       // draw level chart (sensors mounted at top: larger value = emptier tank)
       if (typeof j.tank1 !== 'undefined' || typeof j.tank2 !== 'undefined') {
         updateChart(j.tank1, j.tank2);
@@ -1783,7 +1798,11 @@
   // View logs (toggle window with auto-refresh)
   let logViewOpen = false;
   let logViewInterval = null;
+  let logViewBusy = false;
   async function refreshLogView(){
+    // Не накладываем запросы и не дёргаем устройство, когда вкладка скрыта
+    if (logViewBusy || document.hidden) return;
+    logViewBusy = true;
     try {
       const r = await fetch('/logs.txt');
       if (r.ok) {
@@ -1791,19 +1810,24 @@
         document.getElementById('logView').innerText = text;
       }
     } catch(e) { console.warn('refreshLogView error', e); }
+    finally { logViewBusy = false; }
   }
   async function viewLogs(){
     const pre = document.getElementById('logView');
     if (!logViewOpen) {
+      if (logViewBusy) return;
+      logViewBusy = true;
       try {
         const r = await fetch('/logs.txt');
         if (r.ok) {
           pre.innerText = await r.text();
           pre.style.display = 'block';
           logViewOpen = true;
-          logViewInterval = setInterval(refreshLogView, 5000);
+          // 30 с вместо 5 с: заметно снижает нагрузку на устройство
+          logViewInterval = setInterval(refreshLogView, 30000);
         }
       } catch(e) { console.warn('viewLogs error', e); }
+      finally { logViewBusy = false; }
     } else {
       pre.style.display = 'none';
       logViewOpen = false;
@@ -1922,6 +1946,28 @@
     } else {
       fetch('/control?op=reset_emergency').then(()=>{ if (pollingEnabled) setTimeout(fetchStatus,100); }).catch(e=>console.warn(e));
     }
+  }
+
+  // Принудительный рестарт автоматики с начала цикла
+  function restartCycle(){
+    if (!confirm('Перезапустить цикл автоматики с начала?')) return;
+
+    if (wsClient && wsClient.readyState === WebSocket.OPEN) {
+      wsClient.send(JSON.stringify({type:'control', op:'restart_cycle'}));
+      setUiMessage('Команда рестарта цикла отправлена');
+      return;
+    }
+
+    fetch('/control?op=restart_cycle')
+      .then(function(r){
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        setUiMessage('Цикл автоматики перезапущен');
+        if (pollingEnabled) setTimeout(fetchStatus, 100);
+      })
+      .catch(function(e){
+        console.warn('restartCycle error', e);
+        setUiMessage('Ошибка рестарта цикла');
+      });
   }
 
   </script>

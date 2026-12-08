@@ -1360,9 +1360,23 @@
           emEl.classList.remove('active');
         }
       }
-      // SD card indicator
+      // SD card indicator (сохраняем разметку «огонька», меняем класс и текст)
       const sdEl = document.getElementById('sdIndicator');
-      if (sdEl) sdEl.innerText = 'SD card: ' + (j.sd ? 'present' : 'absent');
+      if (sdEl) {
+        const sdOk = !!j.sd;
+        const sdDot = sdEl.querySelector('.status-dot');
+        if (sdDot) sdDot.className = 'status-dot ' + (sdOk ? 'sd-ok' : 'sd-missing');
+        let sdText = 'SD card: ' + (sdOk ? 'present' : 'absent');
+        if (sdOk && typeof j.sd_free === 'number' && j.sd_free > 0) {
+          sdText += ' (' + Math.round(j.sd_free / 1048576) + ' MB free)';
+        }
+        const lastNode = sdEl.lastChild;
+        if (lastNode && lastNode.nodeType === 3) {
+          lastNode.nodeValue = ' ' + sdText;
+        } else {
+          sdEl.appendChild(document.createTextNode(' ' + sdText));
+        }
+      }
       // draw level chart (sensors mounted at top: larger value = emptier tank)
       if (typeof j.tank1 !== 'undefined' || typeof j.tank2 !== 'undefined') {
         updateChart(j.tank1, j.tank2);

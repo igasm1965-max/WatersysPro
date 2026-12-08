@@ -100,11 +100,38 @@ void migrateUiToSd();
 /// Возвращает true при успехе.
 bool formatSDCard();
 
+/// Свободное место на SD‑карте в байтах (0, если карта недоступна).
+uint32_t getSdFreeBytes();
+
+/// Общий объём SD‑карты в байтах (0, если карта недоступна).
+uint32_t getSdTotalBytes();
+
 /// Истинно, если карта успешно инициализирована (см. initSD)
 extern bool sdPresent;
 
-/// Spinlock guarding all SD/SPIFFS operations
-extern portMUX_TYPE sdMux;
+// ============ СИНХРОНИЗАЦИЯ ДОСТУПА К SD/SPI ============
+// Рекурсивный FreeRTOS-мьютекс (а НЕ spinlock): операции SPI медленные,
+// и держать portENTER_CRITICAL (отключающий прерывания) вокруг них нельзя.
+// Защищает общую SD/SPI-шину от одновременного доступа из главного цикла
+// и из задач AsyncTCP/MQTT.
+
+/// Создаёт мьютекс SD (вызывается из initSD(); идемпотентно)
+void sdLockInit();
+
+/// Захват мьютекса SD. Возвращает true при успехе.
+bool sdLock(uint32_t timeoutMs = 3000);
+
+/// Освобождение мьютекса SD
+void sdUnlock();
+
+/// RAII-обёртка: держит мьютекс SD, пока объект жив.
+struct SdLockGuard {
+  bool locked;
+  explicit SdLockGuard(uint32_t timeoutMs = 3000) : locked(sdLock(timeoutMs)) {}
+  ~SdLockGuard() { if (locked) sdUnlock(); }
+  SdLockGuard(const SdLockGuard&) = delete;
+  SdLockGuard& operator=(const SdLockGuard&) = delete;
+};
 
 /// Проверяет доступность I2C шины и LCD. При зависании переинициализирует Wire и LCD.
 /// Вызывать периодически из loop() (раз в 5-10 секунд).

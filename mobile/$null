@@ -1,0 +1,7 @@
+Unable to find type [Security.CredentialsManagement.PasswordVault].
+At line:1 char:2
++ ([Security.CredentialsManagement.PasswordVault]::new()).RetrieveAll() ...
++  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : InvalidOperation: (Security.Creden...t.PasswordVault:TypeName) [], RuntimeException
+    + FullyQualifiedErrorId : TypeNotFound
+ 

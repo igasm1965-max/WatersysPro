@@ -28,7 +28,7 @@ sMenuItem mainMenu[] = {
   { mkSystemLogging, mkRoot, "System Logging", NULL },
   { mkScheduleSettings, mkRoot, "Schedule Settings", NULL },
   { mkNightModeSettings, mkRoot, "Night Mode", NULL },
-  { mkResetSettings, mkRoot, "Reset Settings", resetToDefaults },
+  { mkRestartAutoCycle, mkRoot, "Restart Auto Cycle", restartAutoCycleMenu },
   { mkEngineerMenu, mkRoot, "Engineer Menu", EngineerMenuHandler },
   { mkEXIT, mkRoot, "EXIT", NULL },
 

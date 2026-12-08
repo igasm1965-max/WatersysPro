@@ -230,6 +230,9 @@ unsigned long loopStartTime = 0;
 unsigned long hangDetectionTime = 0;
 unsigned long runtimeStateSaveTimerLast = 0;
 
+/// Количество дней для отложенной очистки старых логов (запрос из Web UI)
+uint32_t pendingPruneDays = 0;
+
 // ============ СТРУКТУРЫ МЕНЮ ============
 
 /// Массив пунктов меню
@@ -587,12 +590,65 @@ void loopESP32() {
         }
     }
 
+    // Отложенный сброс аварии, запрошенный из Web UI или MQTT.
+    // Применяем только в главном цикле, чтобы не трогать LCD и реле из
+    // сетевых задач (AsyncTCP / MQTT на ядре 0) и не вызывать гонку I2C,
+    // из-за которой «срывалось» изображение на дисплее устройства.
+    bool resetEmergencyRequested = false;
+    FLAGS_LOCK();
+    if (flags.resetEmergencyRequested) {
+        flags.resetEmergencyRequested = 0;
+        resetEmergencyRequested = true;
+    }
+    FLAGS_UNLOCK();
+    if (resetEmergencyRequested) {
+        resetEmergency();
+    }
+
+    // Отложенные операции с логами на SD, запрошенные из Web UI.
+    // Выполняются в главном цикле, чтобы не блокировать задачу AsyncTCP
+    // и не конфликтовать с записью логов из основного цикла.
+    bool doExportLogs = false;
+    bool doPruneLogs = false;
+    uint32_t pruneDays = 0;
+    FLAGS_LOCK();
+    if (flags.exportLogsRequested) {
+        flags.exportLogsRequested = 0;
+        doExportLogs = true;
+    }
+    if (flags.pruneLogsRequested) {
+        flags.pruneLogsRequested = 0;
+        doPruneLogs = true;
+        pruneDays = pendingPruneDays;
+    }
+    FLAGS_UNLOCK();
+    if (doExportLogs) {
+        exportLogsToSD();
+    }
+    if (doPruneLogs) {
+        pruneEventLogs(pruneDays * 86400UL);
+    }
+
     // Обработка аварийного режима
     if (flags.emergencyMode) {
         handleEmergency();
         displayEmergencyScreen();
         checkEmergencyReset();
     } else {
+        // Отложенный рестарт цикла, запрошенный из Web UI или MQTT.
+        // Применяем только в главном цикле, чтобы не трогать реле и датчики
+        // из сетевых задач (AsyncTCP / MQTT callback).
+        bool restartCycleRequested = false;
+        FLAGS_LOCK();
+        if (flags.restartCycleRequested) {
+            flags.restartCycleRequested = 0;
+            restartCycleRequested = true;
+        }
+        FLAGS_UNLOCK();
+        if (restartCycleRequested) {
+            restartWaterTreatmentCycle();
+        }
+
         // Основная логика автомата состояний
         if (isTimeElapsed(stateUpdateTimerLast, 100)) {
             processAutomaticControl();
@@ -604,6 +660,9 @@ void loopESP32() {
 
     // Периодическая очистка старых логов
     checkAndCleanOldLogs();
+
+    // Периодический сброс буфера журнала на SD (по порогу объёма или таймауту)
+    flushEventLogsToSD();
 
     // Валидация состояния реле
     validateRelayStates();

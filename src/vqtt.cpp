@@ -198,9 +198,35 @@ static void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   }
 
   if (cmd == "reset_emergency") {
-    resetEmergency();
+    // Применяется в главном цикле — MQTT-задача (ядро 0) не трогает LCD/реле
+    // напрямую. Прямой вызов resetEmergency() отсюда приводил к гонке доступа
+    // к I2C-дисплею и «срыву» изображения на устройстве.
+    FLAGS_LOCK();
+    flags.resetEmergencyRequested = 1;
+    FLAGS_UNLOCK();
     saveEventLog(LOG_INFO, EVENT_MANUAL_OPERATION, 0, SRC_MQTT);
-    Serial.println("[VQTT] Emergency reset via MQTT");
+    Serial.println("[VQTT] Emergency reset requested via MQTT");
+    return;
+  }
+
+  // restart_cycle — принудительный рестарт автоматики с начала цикла.
+  // Доступен только в автоматическом режиме и вне аварии.
+  if (cmd == "restart_cycle") {
+    if (flags.manualMode) {
+      Serial.println("[VQTT] restart_cycle rejected: manual mode");
+      saveEventLog(LOG_WARNING, EVENT_MANUAL_OPERATION, MANUAL_COMMAND_REJECTED_AUTO, SRC_MQTT);
+      return;
+    }
+    if (isInEmergencyMode()) {
+      Serial.println("[VQTT] restart_cycle rejected: emergency mode");
+      return;
+    }
+    // Применяется в главном цикле — MQTT callback не трогает реле напрямую.
+    FLAGS_LOCK();
+    flags.restartCycleRequested = 1;
+    FLAGS_UNLOCK();
+    saveEventLog(LOG_INFO, EVENT_MENU_ACTION, 0, SRC_MQTT);
+    Serial.println("[VQTT] Cycle restart requested via MQTT");
     return;
   }
 

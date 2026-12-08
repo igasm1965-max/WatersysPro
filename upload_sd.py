@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
 Simple helper script to package the contents of the `закинуть на сд/`
-directory into a LittleFS image and flash it to the ESP32's SPIFFS
+directory into a LittleFS image and flash it to the ESP32 filesystem
 partition.  After the device reboots it will copy those files onto an
-inserted SD card; this is the easiest way to populate the card from a PC.
+inserted SD card (see migrateUiToSd() in src/utils.cpp); this is the
+easiest way to populate the card from a PC.
 
 Usage:
     python upload_sd.py [COMx]

@@ -12,6 +12,7 @@
 #include "structures.h"
 #include "state_machine.h"
 #include "emergency.h"
+#include "timers.h"
 
 extern Preferences preferences;
 
@@ -30,6 +31,7 @@ static String safeGetPref(const char *key, const String &def = "") {
 #include <SD.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <memory>
 
 // Добавляет в JSON статуса диагностику восстановления после сбоя питания:
 // признак "вода обработана" и счётчик восстановлений режима.
@@ -40,6 +42,8 @@ static void addRuntimeInfo(DynamicJsonDocument& doc, SystemFlags& flags) {
   rt["last_restore_ts"] = getRuntimeLastRestoreTs();
   rt["restored_state"] = (int)getRuntimeRestoredState();
   rt["restored_state_text"] = getStateText(getRuntimeRestoredState());
+  // Причина последнего сброса (Power-on / Task WDT / Panic / ...) для диагностики
+  rt["reset_reason"] = getResetReason();
 }
 
 // Helper to stringify macro values into adjacent string literals inside raw HTML
@@ -239,9 +243,11 @@ static void broadcastStatus() {
   mqtt["connected"] = vqtt_isConnected();
   mqtt["broker"] = vqtt_getBroker();
   mqtt["topic_base"] = vqtt_getTopicBase();
-  // SD card presence
+  // SD card presence and free space
   extern bool sdPresent;
   doc["sd"] = sdPresent ? 1 : 0;
+  doc["sd_free"] = getSdFreeBytes();
+  doc["sd_total"] = getSdTotalBytes();
  
   // Emergency status
   JsonObject emergency = doc.createNestedObject("emergency");
@@ -685,6 +691,8 @@ static void handleStatus(AsyncWebServerRequest* request) {
   }
   extern bool sdPresent;
   doc["sd"] = sdPresent ? 1 : 0;
+  doc["sd_free"] = getSdFreeBytes();
+  doc["sd_total"] = getSdTotalBytes();
 
   JsonObject emergency = doc.createNestedObject("emergency");
   emergency["active"] = isInEmergencyMode();
@@ -707,7 +715,27 @@ static void handleControl(AsyncWebServerRequest* request) {
   String op = request->getParam("op")->value();
 
   if (op == "reset_emergency") {
-    resetEmergency();
+    // Применяется в главном цикле — сетевые задачи не трогают LCD/реле напрямую.
+    // Прямой вызов resetEmergency() отсюда приводил к гонке доступа к I2C-дисплею
+    // (задача AsyncTCP пишет на LCD параллельно с главным циклом) и «срыву» экрана.
+    FLAGS_LOCK();
+    flags.resetEmergencyRequested = 1;
+    FLAGS_UNLOCK();
+    request->send(200, "text/plain", "ok");
+    sendStatusNow();
+    return;
+  }
+
+  if (op == "restart_cycle") {
+    if (flags.manualMode || isInEmergencyMode()) {
+      request->send(409, "text/plain", "manual or emergency mode");
+      return;
+    }
+    // Применяется в главном цикле — сетевые задачи не трогают реле напрямую.
+    FLAGS_LOCK();
+    flags.restartCycleRequested = 1;
+    FLAGS_UNLOCK();
+    saveEventLog(LOG_INFO, EVENT_MENU_ACTION, 0, SRC_WEB);
     request->send(200, "text/plain", "ok");
     sendStatusNow();
     return;
@@ -850,7 +878,25 @@ void onWsEvent(AsyncWebSocket* serverWS, AsyncWebSocketClient* client, AwsEventT
         String sop = String(op);
 
         if (sop == "reset_emergency") {
-          resetEmergency();
+          // Применяется в главном цикле — см. комментарий в handleControl().
+          FLAGS_LOCK();
+          flags.resetEmergencyRequested = 1;
+          FLAGS_UNLOCK();
+          client->text("{\"responseTo\":\"control\",\"ok\":true,\"message\":\"ok\"}");
+          sendStatusNow();
+          return;
+        }
+
+        if (sop == "restart_cycle") {
+          if (flags.manualMode || isInEmergencyMode()) {
+            client->text("{\"responseTo\":\"control\",\"ok\":false,\"message\":\"manual or emergency mode\"}");
+            return;
+          }
+          // Применяется в главном цикле — сетевые задачи не трогают реле напрямую.
+          FLAGS_LOCK();
+          flags.restartCycleRequested = 1;
+          FLAGS_UNLOCK();
+          saveEventLog(LOG_INFO, EVENT_MENU_ACTION, 0, SRC_WEB);
           client->text("{\"responseTo\":\"control\",\"ok\":true,\"message\":\"ok\"}");
           sendStatusNow();
           return;
@@ -1329,22 +1375,15 @@ void initWebServer() {
     }
     request->send(400, "application/json", "{\"error\":\"no mask provided\"}"); });
 
-  // Export logs to SD card (returns {"ok":true} if successful)
+  // Export logs to SD card — тяжёлую SD-операцию (копирование всего лога)
+  // выполняем в главном цикле, чтобы не блокировать задачу AsyncTCP и не
+  // конфликтовать с записью логов из основного цикла.
   server.on("/api/export_logs", HTTP_GET, [](AsyncWebServerRequest* request) {
-    bool ok = exportLogsToSD();
-    DynamicJsonDocument doc(128);
-    doc["ok"] = ok;
-    if (!ok) {
-      extern bool sdPresent;
-      if (!sdPresent) {
-        doc["error"] = "no sd card";
-      } else {
-        doc["error"] = "write failure";
-      }
-    }
-    String out;
-    serializeJson(doc, out);
-    request->send(200, "application/json", out);
+    extern SystemFlags flags;
+    FLAGS_LOCK();
+    flags.exportLogsRequested = 1;
+    FLAGS_UNLOCK();
+    request->send(200, "application/json", "{\"ok\":true,\"accepted\":true}");
   });
 
   // List files on SD card
@@ -1357,8 +1396,8 @@ void initWebServer() {
     bool first = true;
 
     if (sdPresent) {
-      // serialize with other SD users
-      // acquire spinlock
+      // Сериализуем доступ к SD/SPI между задачами (главный цикл пишет логи)
+      SdLockGuard _sd;
       WDT_RESET();
       // open root of SD card; the mount point itself is "/sd" so we want
       // the directory inside it, not a literal "/sd" subdirectory.
@@ -1414,14 +1453,18 @@ void initWebServer() {
       request->send(404, "text/plain", "not found");
       return;
     }
-    // Check file size before sending to avoid out-of-memory on large files
-    File f = SD.open(path, FILE_READ);
-    if (!f) {
-      request->send(500, "text/plain", "failed to open file");
-      return;
+    // Проверяем размер файла (open/close под мьютексом SD)
+    size_t fileSize = 0;
+    {
+      SdLockGuard _sd;
+      File f = SD.open(path, FILE_READ);
+      if (!f) {
+        request->send(500, "text/plain", "failed to open file");
+        return;
+      }
+      fileSize = f.size();
+      f.close();
     }
-    size_t fileSize = f.size();
-    f.close();
     // Reject files larger than 45KB to prevent heap exhaustion (maxAlloc ~61KB)
     if (fileSize > 45000) {
       request->send(413, "text/plain", "file too large");
@@ -1439,7 +1482,26 @@ void initWebServer() {
       contentType = "text/plain; charset=utf-8";
     }
     Serial.printf("[Web] GET /api/sd_file?name=%s from %s (size=%u)\n", path.c_str(), clientIP.toString().c_str(), (unsigned int)fileSize);
-    AsyncWebServerResponse *response = request->beginResponse(SD, path, contentType);
+    // Отдаём файл чанками: каждый read защищён мьютексом SD (сериализация с
+    // записью логов из главного цикла). Весь файл в ОЗУ не грузим.
+    auto filePtr = std::make_shared<File>(SD.open(path, FILE_READ));
+    if (!*filePtr) {
+      request->send(500, "text/plain", "failed to open file");
+      return;
+    }
+    AsyncWebServerResponse* response = request->beginChunkedResponse(
+        contentType,
+        [filePtr](uint8_t* buffer, size_t maxLen, size_t index) -> size_t {
+          (void)index;
+          SdLockGuard _sd;
+          if (!*filePtr) return 0;
+          size_t n = filePtr->read(buffer, maxLen);
+          return n;
+        });
+    if (!response) {
+      request->send(500, "text/plain", "Internal Server Error");
+      return;
+    }
     response->addHeader("Access-Control-Allow-Origin", "*");
     request->send(response);
   });
@@ -1466,6 +1528,7 @@ void initWebServer() {
         if (!fname.startsWith("/")) fname = "/" + fname;
         bool ok = false;
         extern bool sdPresent;
+        SdLockGuard _sd;
         if (sdPresent && SD.exists(fname)) {
           ok = SD.remove(fname);
         }
@@ -1482,18 +1545,37 @@ void initWebServer() {
       }
     });
 
-  // Export readable logs — используем стриминг для предотвращения ошибки 500
-  // при нехватке непрерывной памяти на больших кучах String
+  // Export readable logs — chunked-ответ с ограничением объёма.
+  // Раньше весь лог собирался в AsyncResponseStream (в ОЗУ), а UI в режиме
+  // "View logs" опрашивал его каждые 5 с — это перегружало устройство и
+  // приводило к перезагрузкам по watchdog. Теперь ответ отдаётся чанками,
+  // без удержания всего буфера в памяти.
   server.on("/logs.txt", HTTP_GET, [](AsyncWebServerRequest* request) {
     IPAddress clientIP = request->client()->remoteIP();
-    Serial.printf("[Web] GET /logs.txt from %s\n", clientIP.toString().c_str());
-    AsyncResponseStream *response = request->beginResponseStream("text/plain; charset=utf-8");
+    unsigned freeHeap = ESP.getFreeHeap();
+    Serial.printf("[Web] GET /logs.txt from %s (heap=%u)\n",
+                  clientIP.toString().c_str(), freeHeap);
+
+    // Не формируем ответ при критически низкой куче
+    if (freeHeap < 16000) {
+      request->send(503, "text/plain; charset=utf-8",
+                    "Service busy: low memory, retry later\n");
+      return;
+    }
+
+    // Отдаём только последние 100 событий (см. EventLogTextStreamer)
+    auto streamer = std::make_shared<EventLogTextStreamer>(100);
+    AsyncWebServerResponse* response = request->beginChunkedResponse(
+        "text/plain; charset=utf-8",
+        [streamer](uint8_t* buffer, size_t maxLen, size_t index) -> size_t {
+          (void)index;
+          return streamer->fill(buffer, maxLen);
+        });
     if (!response) {
       request->send(500, "text/plain", "Internal Server Error");
       return;
     }
     response->addHeader("Access-Control-Allow-Origin", "*");
-    streamEventsAsText(*response);
     request->send(response);
   });
 
@@ -1516,10 +1598,16 @@ void initWebServer() {
       request->send(200, "application/json", "{\"ok\":true}");
       return;
     } else if (act == "prune") {
+      // Тяжёлую операцию (перезапись всего лога) откладываем в главный цикл,
+      // чтобы не блокировать задачу AsyncTCP и не конфликтовать с записью логов.
       uint32_t days = doc["days"] | 0;
-      uint32_t secs = days * 86400UL;
-      pruneEventLogs(secs);
-      request->send(200, "application/json", "{\"ok\":true}");
+      extern SystemFlags flags;
+      extern uint32_t pendingPruneDays;
+      pendingPruneDays = days;
+      FLAGS_LOCK();
+      flags.pruneLogsRequested = 1;
+      FLAGS_UNLOCK();
+      request->send(200, "application/json", "{\"ok\":true,\"accepted\":true}");
       return;
     } else {
       request->send(400, "application/json", "{\"error\":\"unknown action\"}");
@@ -1601,11 +1689,13 @@ void initWebServer() {
         if (filename.indexOf("..") >= 0) { Serial.println("[Web] sd_upload: invalid filename"); return; }
         String path = "/" + filename;
         Serial.printf("[Web] sd_upload: writing %s\n", path.c_str());
+        SdLockGuard _sd;
         sdUploadFile = SD.open(path, FILE_WRITE);
         if (!sdUploadFile) { Serial.println("[Web] sd_upload: open failed"); return; }
         sdUploadOk = true;
       }
       if (sdUploadOk && sdUploadFile) {
+        SdLockGuard _sd;
         if (len) sdUploadFile.write(data, len);
         if (final) {
           sdUploadFile.close();

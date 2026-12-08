@@ -17,6 +17,7 @@
 #include "utils.h"
 #include "engineer_menu.h"
 #include "emergency.h"
+#include "state_machine.h"
 
 // Флаг для перехода в инженерное подменю после ввода пароля
 extern bool engineerMenuRequested;
@@ -37,7 +38,6 @@ void saveTimerSetting(uint8_t timerType, uint8_t hours, uint8_t minutes, uint8_t
 void saveTankSettings(uint8_t tankNumber, int minLevel, int maxLevel);
 void saveScheduleSettings();
 void saveFilterCleaningPeriod(uint32_t intervalSeconds);
-void resetAllSettings();
 
 // ============ ВНЕШНИЕ ПЕРЕМЕННЫЕ ============
 
@@ -1058,20 +1058,40 @@ void clearEventLogsMenu() {
   delay(1200);
 }
 
-/// Сброс настроек
-void resetToDefaults() {
-  if (confirmAction("Reset settings?")) {
-    resetAllSettings();
-    
+/// Принудительный рестарт автоматики с начала цикла обработки воды
+void restartAutoCycleMenu() {
+  if (flags.manualMode) {
     lcd.clear();
     lcd.setCursor(0, 0);
-    lcd.print("Settings reset!");
+    lcd.print("Manual mode!");
     lcd.setCursor(0, 1);
-    lcd.print("Restarting...");
+    lcd.print("Switch to Auto");
     delay(2000);
-    
-    softReset();
+    return;
   }
+
+  if (isInEmergencyMode()) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Emergency active");
+    lcd.setCursor(0, 1);
+    lcd.print("Reset emergency first");
+    delay(2000);
+    return;
+  }
+
+  if (!confirmAction("Restart cycle?")) {
+    return;
+  }
+
+  restartWaterTreatmentCycle();
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Cycle restarted");
+  delay(1200);
+
+  forceRedisplay();
 }
 
 // ============ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ============

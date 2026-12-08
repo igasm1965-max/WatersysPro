@@ -3,8 +3,11 @@
  * @brief Интерфейс управления таймерами и RTC
  */
 
-#ifndef TIMERS_H
-#define TIMERS_H
+// Уникальный guard: FreeRTOS-заголовок <freertos/timers.h> также использует
+// макрос TIMERS_H, поэтому имя гарда должно быть уникальным, иначе наш
+// заголовок молча пропускается после подключения FreeRTOS.
+#ifndef WATERSYS_TIMERS_H
+#define WATERSYS_TIMERS_H
 
 #include "config.h"
 #include "structures.h"
@@ -23,6 +26,13 @@ bool ntpSyncLoop();
 
 /// Инициализация Watchdog
 void initWatchdog();
+
+/// Сброс watchdog таймера с учётом рантайм-настройки (safetySettings.watchdogEnabled)
+void wdtReset();
+
+/// Применяет текущую настройку watchdog (вкл/выкл/таймаут) к аппаратному TWDT.
+/// Нужно вызывать после изменения safetySettings.watchdogEnabled/watchdogTimeout.
+void applyWatchdogSetting();
 
 /// Инициализация I2C шины
 void initI2C();

@@ -46,6 +46,31 @@ String exportEventsAsText();
 /// без создания промежуточной String. Предотвращает ошибку 500 при нехватке кучи.
 void streamEventsAsText(Print& output);
 
+/// Поточный генератор текста журнала для chunked-ответов веб-сервера.
+/// Формирует строки по мере отправки и НЕ держит весь ответ в ОЗУ —
+/// устраняет перегрузку/перезагрузку устройства при просмотре логов.
+class EventLogTextStreamer {
+public:
+  explicit EventLogTextStreamer(int maxEvents = 100);
+
+  /// Заполняет буфер следующей порцией текста. Возвращает число записанных
+  /// байт; 0 — данные закончились (конец ответа).
+  size_t fill(uint8_t* buffer, size_t maxLen);
+
+private:
+  void initIfNeeded();
+
+  int maxEvents_;
+  int total_;
+  int start_;
+  int next_;
+  bool initialized_;
+  bool wroteAny_;
+  char line_[EVENT_LOG_LINE_LEN];
+  int lineLen_;
+  int linePos_;
+};
+
 /// Поворот/архивация логов (events.log -> events.log.bak) и создание нового пустого журнала
 
 /// Удаляет события старше указанного возраста (секунды) из памяти и диска
@@ -120,5 +145,10 @@ void deleteOldEventLogs(uint32_t maxAgeSeconds);
 /// Экспортирует файлы журнала из SPIFFS на карту SD (если доступна).
 /// Возвращает true при успешном копировании.
 bool exportLogsToSD();
+
+/// Сбрасывает буферизованные строки журнала на SD-карту.
+/// force=false — только если буфер заполнен или истёк интервал (для loop());
+/// force=true  — немедленно (перед экспортом/очисткой/выключением).
+void flushEventLogsToSD(bool force = false);
 
 #endif // EVENT_LOGGING_H

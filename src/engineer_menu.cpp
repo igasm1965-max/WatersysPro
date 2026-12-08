@@ -13,6 +13,7 @@
 #include "menu.h"
 #include "prefs.h"
 #include "utils.h"
+#include "timers.h"
 
 #ifdef ENABLE_WIFI
 #include <WiFi.h>
@@ -358,14 +359,15 @@ void editSensorPollPeriod() {
 
 void toggleWatchdog() {
   safetySettings.watchdogEnabled = !safetySettings.watchdogEnabled;
-  
+  saveSafetySettings();
+  // Реально применяем настройку к аппаратному TWDT — иначе тумблер не работает.
+  applyWatchdogSetting();
+
   lcd.clear();
   lcd.setCursor(0, 1);
   lcd.print("  Watchdog: ");
   lcd.print(safetySettings.watchdogEnabled ? "ON" : "OFF");
   delay(1500);
-  
-  saveSafetySettings();
 }
 
 void editWatchdogTimeout() {
@@ -373,6 +375,7 @@ void editWatchdogTimeout() {
   editValue("Watchdog Timeout", &temp, 1, 30, 1, "sec");
   safetySettings.watchdogTimeout = (uint8_t)temp;
   saveSafetySettings();
+  applyWatchdogSetting();
 }
 
 // ============ СМЕНА ПАРОЛЯ ============
@@ -1403,7 +1406,9 @@ void loadSafetySettings() {
   
   // ============ ПАРОЛЬ И WATCHDOG ============
   safetySettings.engineerPassword = preferences.getULong("sf_pwd", ENGINEER_PASSWORD);
-  safetySettings.watchdogEnabled = preferences.getUChar("sf_wdt_en", false);
+  // По умолчанию watchdog включён (WATCHDOG_ENABLED); пользователь может
+  // выключить его из инженерного меню — тогда TWDT не активируется.
+  safetySettings.watchdogEnabled = preferences.getUChar("sf_wdt_en", WATCHDOG_ENABLED);
   safetySettings.watchdogTimeout = preferences.getUChar("sf_wdt_to", WDT_TIMEOUT_SECONDS);
   
   // ============ ПАРАМЕТРЫ НАСОСА ============

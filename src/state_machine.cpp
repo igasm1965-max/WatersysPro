@@ -152,6 +152,89 @@ void applyStateOutputs(SystemState state) {
     }
 }
 
+// ============ ПРИНУДИТЕЛЬНЫЙ РЕСТАРТ ЦИКЛА ============
+
+/// Жёсткий рестарт автоматики с начала цикла обработки воды.
+/// Выключает реле, сбрасывает флаги и таймеры фаз, затем:
+///  - бак 1 пуст  -> начинаем с наполнения бака 1;
+///  - бак 1 не пуст -> начинаем с озонации (полная обработка воды заново).
+/// В ручном и аварийном режимах рестарт запрещён.
+void restartWaterTreatmentCycle() {
+    extern SystemFlags flags;
+    extern int tank1Level;
+    extern TankParams tank1;
+    extern uint32_t ozonationDuration;
+    extern uint32_t currentOzonationRemaining;
+    extern uint32_t currentAerationRemaining;
+    extern uint32_t currentSetlingRemaining;
+    extern uint32_t currentBackwashRemaining;
+    extern void turnOffAllRelays();
+    extern void readUltrasonicSensors();
+    extern void checkTankEmptyStatus();
+    extern void startPumpEmergencyMonitoring();
+    extern void stopPumpEmergencyMonitoring();
+    extern void stopPump2EmergencyMonitoring();
+
+    if (flags.manualMode || flags.emergencyMode) {
+        Serial.println("[FSM] Restart cycle rejected: manual or emergency mode");
+        return;
+    }
+
+    Serial.println("[FSM] Manual restart of water treatment cycle requested");
+
+    // 1. Останавливаем насосы и снимаем все выходы.
+    stopPumpEmergencyMonitoring();
+    stopPump2EmergencyMonitoring();
+    turnOffAllRelays();
+
+    // 2. Сбрасываем прогресс цикла и таймеры фаз.
+    FLAGS_LOCK();
+    flags.waterTreatmentInProgress = 0;
+    flags.backwashInProgress = 0;
+    flags.waterTreated = 0;
+    flags.backwashDryRunError = 0;
+    flags.firstFiltrationCycle = 1;
+    FLAGS_UNLOCK();
+
+    currentOzonationRemaining = 0;
+    currentAerationRemaining = 0;
+    currentSetlingRemaining = 0;
+    currentBackwashRemaining = 0;
+
+    // 3. Решение о стартовой фазе принимаем по актуальным уровням.
+    readUltrasonicSensors();
+    checkTankEmptyStatus();
+
+    SystemState target;
+    if (flags.tank1Empty) {
+        target = STATE_FILLING_TANK1;
+    } else {
+        target = STATE_OZONATION;
+        FLAGS_LOCK();
+        flags.waterTreatmentInProgress = 1;
+        FLAGS_UNLOCK();
+        currentOzonationRemaining = ozonationDuration;
+    }
+
+    // 4. Принудительно применяем целевую фазу, даже если она совпадает с текущей:
+    //    цикл должен начаться заново, а не продолжиться.
+    systemContext.previousState = systemContext.currentState;
+    systemContext.currentState = target;
+    systemContext.stateStartTime = millis();
+
+    applyStateOutputs(target);
+    if (target == STATE_FILLING_TANK1) {
+        startPumpEmergencyMonitoring();
+    }
+
+    // 5. Фиксируем чекпоинт и пишем событие в журнал.
+    saveRuntimeState(true);
+    saveEventLog(LOG_INFO, EVENT_MENU_ACTION, 0);
+    saveEventLog(LOG_INFO, EVENT_SYSTEM_STATE_CHANGE, (uint16_t)target);
+
+    Serial.printf("[FSM] Cycle restarted from %s\n", getStateText(target));
+}
+
 /// Применяет восстановленное после сбоя питания состояние.
 /// ВАЖНО: вызывать только после initSensors()/initDisplay(), чтобы включать
 /// насосы на основании актуальных показаний датчиков, а не нулей.

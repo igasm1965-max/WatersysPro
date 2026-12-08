@@ -272,27 +272,50 @@ void recalculateRTCForTimezone(int8_t oldOffset, int8_t newOffset) {
 
 // ============ ИНИЦИАЛИЗАЦИЯ WATCHDOG ============
 
+/// Сброс watchdog таймера с учётом рантайм-настройки.
+/// Если watchdog выключен пользователем — не трогаем TWDT (иначе будет ошибка
+/// "task not found" и перезагрузка невозможна по определению).
+void wdtReset() {
+  extern SystemFlags flags;
+  if (flags.watchdogEnabled) {
+    esp_task_wdt_reset();
+  }
+}
+
+/// Применяет текущую настройку watchdog (safetySettings.watchdogEnabled)
+/// к аппаратному Task Watchdog Timer. Позволяет реально включать/выключать
+/// watchdog из инженерного меню (раньше тумблер был «косметическим», т.к.
+/// использовалась compile-time константа WATCHDOG_ENABLED).
+void applyWatchdogSetting() {
+  extern SystemFlags flags;
+  extern SafetySettings safetySettings;
+
+  if (safetySettings.watchdogEnabled) {
+    uint32_t to = (uint32_t)safetySettings.watchdogTimeout;
+    if (to == 0) to = WDT_TIMEOUT_SECONDS;
+    esp_task_wdt_config_t cfg = {
+        .timeout_ms = to * 1000U,
+        .idle_core_mask = 0,
+        .trigger_panic = true };
+    // ESP-IDF v5 может уже инициализировать TWDT, используем reconfigure
+    esp_err_t err = esp_task_wdt_reconfigure(&cfg);
+    if (err != ESP_OK) {
+      err = esp_task_wdt_init(&cfg);
+    }
+    esp_task_wdt_add(NULL); // Добавляем текущую (loop) задачу
+    flags.watchdogEnabled = 1;
+    Serial.printf("[WDT] Enabled, timeout=%us\n", (unsigned)to);
+  } else {
+    esp_task_wdt_delete(NULL);
+    esp_task_wdt_deinit();
+    flags.watchdogEnabled = 0;
+    Serial.println("[WDT] Disabled (no resets)");
+  }
+}
+
 /// Инициализирует watchdog таймер
 void initWatchdog() {
-  extern SystemFlags flags;
-
-  if (!WATCHDOG_ENABLED) {
-    flags.watchdogEnabled = 0;
-    return;
-  }
-
-  // Инициализируем встроенный watchdog ESP32
-  esp_task_wdt_config_t _wdt_cfg = { .timeout_ms = (WDT_TIMEOUT_SECONDS * 1000), .idle_core_mask = 0, .trigger_panic = true };
-  // ESP-IDF v5 может уже инициализировать TWDT, используем reconfigure
-  esp_err_t err = esp_task_wdt_reconfigure(&_wdt_cfg);
-  if (err != ESP_OK) {
-    err = esp_task_wdt_init(&_wdt_cfg);
-  }
-  esp_task_wdt_add(NULL); // Добавляем текущую задачу
-  flags.watchdogEnabled = 1;
-  Serial.printf("[WDT] Initialized, timeout=%ds\n", WDT_TIMEOUT_SECONDS);
-  
-  (void)WDT_TIMEOUT_SECONDS; // reserved for future reporting
+  applyWatchdogSetting();
 }
 
 /// Сбрасывает watchdog таймер
