@@ -20,7 +20,7 @@ static bool logsOnSD() {
 
 /**
  * @file event_logging.cpp
- * @brief Реализация логирования событий в SPIFFS
+ * @brief Реализация логирования событий (RAM + SD-карта)
  * @details Функции сохранения, чтения и управления событиями
  */
 
@@ -28,9 +28,9 @@ static bool logsOnSD() {
 #include "event_logging.h"
 #include "config.h"
 #include "structures.h"
-// SPIFFS is still used for web UI assets; logs themselves are stored on
-// SD when a card is present.  The old SPIFFS-only code paths remain as a
-// fallback when no card is installed.
+// Web UI assets are stored in LittleFS; logs themselves are stored on SD
+// when a card is present. When no card is installed, logs stay in the RAM
+// ring buffer and are published over MQTT.
 // removed SPIFFS-specific code
 #include <SD.h>
 #include "menu.h"
@@ -42,7 +42,7 @@ static const char* getLogSourceString(LogSource src);
 
 // ============ ИНИЦИАЛИЗАЦИЯ ФАЙЛОВОЙ СИСТЕМЫ ============
 
-/// Инициализирует файловую систему SPIFFS
+/// Инициализирует файловую систему (LittleFS)
 // attempt to convert any old binary-format log file to new text format
 void migrateOldBinaryLog() {
     SdLockGuard _sd;
@@ -163,7 +163,7 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param) {
   saveEventLog(level, eventType, param, 0);
 }
 
-/// Сохраняет событие в журнал (в памяти и SPIFFS)
+/// Сохраняет событие в журнал (в памяти и на SD)
 void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t additionalInfo) {
   extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
   extern uint8_t eventLogIndex;
@@ -324,7 +324,7 @@ void saveWDTStats() {
 
 // ============ ЗАГРУЗКА СОБЫТИЙ ============
 
-/// Загружает события из SPIFFS в ОЗУ буфер
+/// Загружает события с SD в ОЗУ-буфер
 /// Helper to parse a text line into an EventLog struct.
 /// Handles two formats:
 ///   DD.MM.YYYY HH:MM - type:XX param:XX lvl:X ...   (without seconds, from prune/deleteOld)
@@ -391,7 +391,7 @@ static bool copyFileToSD(const char* spiffsPath, const char* sdPath) {
   return false;
 }
 
-/// Экспортирует весь лог событий из SPIFFS на SD и очищает SPIFFS-файл.
+/// Экспортирует активный журнал с SD в архив /logs/ и очищает /events.log.
 bool exportLogsToSD() {
   SdLockGuard _sd;
   // Robustly archive the current text log to a dated file on SD card
@@ -479,7 +479,7 @@ bool exportLogsToSD() {
   }
 }
 
-/// Загружает статистику WDT из хранилища (SD или SPIFFS)
+/// Загружает статистику WDT из хранилища (SD)
 void loadWDTStats() {
   SdLockGuard _sd;
   extern WDTStats wdtStats;

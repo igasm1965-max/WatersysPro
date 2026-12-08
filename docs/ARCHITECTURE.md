@@ -1,6 +1,6 @@
 # Архитектура WaterSysPro
 
-Постоянный справочник по архитектуре и компонентам системы. Версия: **1.3.5**.
+Постоянный справочник по архитектуре и компонентам системы. Версия: **1.4.1**.
 
 ## Общая архитектура
 
@@ -62,17 +62,21 @@
 | Компонент | Статус | Примечание |
 |-----------|--------|------------|
 | FSM (7 состояний) | ✅ Работает | IDLE → FILLING → OZONATION → AERATION → SETTLING → FILTRATION → BACKWASH |
-| MQTT (PubSubClient) | ✅ Работает | Plain + TLS, CA pinning (ISRG Root X1), keepalive 120s |
-| Web Server | ✅ Работает | REST API + WebSocket, LittleFS для UI |
-| LCD + Encoder | ✅ Работает | 20x4, инженерное меню |
+| MQTT (PubSubClient) | ✅ Работает | Plain + TLS, CA pinning (ISRG Root X1), keepalive 120s, QoS 1 на командах |
+| Web Server | ✅ Работает | REST API + WebSocket, chunked-ответы, LittleFS для UI |
+| LCD + Encoder | ✅ Работает | 20x4, инженерное меню, восстановление I2C |
 | Sensors (HC-SR04) | ✅ Работает | 2 датчика, гистерезис, защита от сухого хода |
-| SD Card | ✅ Работает | Логирование, fallback на LittleFS |
+| SD Card | ✅ Работает | Логи и UI; LittleFS хранит UI, автокопирование на SD, рекурсивное форматирование |
+| SD/SPI синхронизация | ✅ Работает | Рекурсивный FreeRTOS-мьютекс (sdLock / SdLockGuard) |
 | Emergency System | ✅ Работает | Pump dry-run, аварийные флаги |
+| Power-Loss Recovery | ✅ Работает | NVS-чекпоинт, возобновление фазы с начала (v1.4.0) |
+| Restart Cycle | ✅ Работает | LCD / HTTP / WS / MQTT, только в автоматическом режиме |
+| Wi-Fi Manager | ✅ Работает | Политика AP always-on, STA с backoff, диагностика AP/STA |
 | NTP Sync | ✅ Работает | 3 NTP сервера, часовой пояс |
 | OTA Updates | ✅ Работает | С паролем |
-| Watchdog | ✅ Работает | 60s таймаут |
-| Flash Usage | ⚠️ 94.6% | Критично мало места для новых функций |
-| RAM Usage | ✅ 16.3% | Достаточно |
+| Watchdog | ✅ Работает | 60s, рантайм-тумблер в инженерном меню |
+| Flash Usage | ⚠️ ~95% | Мало места для новых функций |
+| RAM Usage | ✅ Низкое | Достаточно |
 
 ### Backend (Node.js / Express)
 | Компонент | Статус | Примечание |
@@ -110,9 +114,19 @@
 | Mosquitto | ✅ Работает | С аутентификацией |
 | Nginx config | ✅ Работает | HTTPS, HSTS, WebSocket proxy |
 
+## Команды управления
+
+- **HTTP/WebSocket**: `GET /control?op=restart_cycle`, `GET /control?op=reset_emergency`;
+  WebSocket-команды `{"type":"control","op":"restart_cycle"|"reset_emergency"}`.
+- **MQTT**: `<topic_base>/cmd/<target>` (QoS 1). Поддерживаемые цели:
+  `pump1`, `pump2`, `aeration`, `ozone`, `filter`, `backwash`, `set_mode`,
+  `reset_emergency`, `getlogs`, `restart_cycle`.
+- Сетевые задачи не трогают LCD/реле напрямую: сброс аварии и рестарт цикла
+  выставляют флаг под `FLAGS_LOCK()` и выполняются в контексте главного цикла.
+
 ## Ключевые технологии
 
-- **Прошивка**: ESP32, PlatformIO, Arduino framework, PubSubClient, AsyncWebServer
+- **Прошивка**: ESP32, PlatformIO, Arduino framework, PubSubClient, AsyncWebServer, LittleFS
 - **Backend**: Node.js, Express, Socket.IO, mqtt, express-rate-limit, prom-client
 - **Mobile**: React Native, Expo, expo-secure-store, MQTT over WSS
 - **Инфраструктура**: Docker Compose, PostgreSQL, Prometheus, Grafana, Mosquitto, Nginx

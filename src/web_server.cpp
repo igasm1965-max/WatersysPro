@@ -582,7 +582,7 @@ static const char RESCUE_PAGE[] PROGMEM =
   "<p class=note>После загрузки index.html перезагрузите страницу.<br>"
   "SD: %s | LittleFS: %s | IP: %s</p></body></html>";
 
-// root page handler (serves index.html from SD/SPIFFS)
+// root page handler (serves index.html from SD/LittleFS)
 static void handleRoot(AsyncWebServerRequest* request) {
   IPAddress clientIP = request->client()->remoteIP();
   Serial.printf("[Web] GET / from %s\n", clientIP.toString().c_str());
@@ -1237,7 +1237,7 @@ void initWebServer() {
 
   server.on("/control", HTTP_GET, handleControl);
   server.on("/legacy", HTTP_GET, handleLegacy);
-  // Admin UI moved to SPIFFS (data/logfilter.html) — embedded copy removed to save flash
+  // Admin UI served from LittleFS (data/logfilter.html) — embedded copy removed to save flash
 
   server.on("/admin/log_filter", HTTP_GET, [](AsyncWebServerRequest* request) {
     if (!sendStaticResource(request, "/logfilter.html", "text/html")) {

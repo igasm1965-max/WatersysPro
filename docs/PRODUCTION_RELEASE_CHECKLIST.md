@@ -1,7 +1,7 @@
 # Production Release Checklist
 
-Дата: 2026-04-20 (актуализировано: 2026-10-15)
-Версия релиза: **v1.3.5**
+Дата: 2026-04-20 (актуализировано: 2026-12-08)
+Версия релиза: **v1.4.1**
 Назначение: обязательный предрелизный gate перед выкладкой в production.
 
 ## 1. Security Gate
@@ -30,7 +30,7 @@
 ## 5. Docs/Release Gate
 - [x] Обновлены release notes и changelog.
 - [x] Обновлен `docs/archive/PRODUCTION_HARDENING_TRACKER.md` по факту (2026-10-15).
-- [x] Зафиксированы результаты smoke-проверок с датой (см. `docs/SMOKE_RESULTS_2026-10-15.md`).
+- [x] Зафиксированы результаты smoke-проверок с датой (см. `docs/archive/SMOKE_RESULTS_2026-10-15.md`).
 
 ## Открытые (внешние) пункты
 - [x] Сборка production APK (EAS) — выполнена 2026-11-03: build #71 (`versionCode` 71, v1.1.0, commit `d1da261`), статус FINISHED. `google-services.json` подаётся через file env-секрет `GOOGLE_SERVICES_JSON` + динамический [`mobile/app.config.js`](../mobile/app.config.js).
@@ -41,4 +41,4 @@
 - Tech Lead: ____________________
 - QA: ___________________________
 - DevOps: _______________________
-- Дата/время релиза: 2026-10-15, WaterSysPro v1.3.5 🏷️
+- Дата/время релиза: 2026-12-08, WaterSysPro v1.4.1 🏷️

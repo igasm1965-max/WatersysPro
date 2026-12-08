@@ -1,7 +1,7 @@
 # Version Management Guidelines
 
 ## Current Version
-**v1.4.0** (2026-11-30)
+**v1.4.1** (2026-12-08)
 
 ## Versioning Scheme
 This project uses [Semantic Versioning](https://semver.org/):
@@ -138,4 +138,4 @@ git config user.email "your@email.com"
 
 ---
 
-Last updated: 2026-07-06
+Last updated: 2026-12-08

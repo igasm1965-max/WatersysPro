@@ -1,13 +1,17 @@
-# 📱 Приложение для удаленного управления WatersysPro
+# 📱 Приложение для удалённого управления WatersysPro
 
 ## 🎯 Назначение приложения
 
-Это мобильное приложение React Native позволяет:
-- 📊 **Мониторить** состояние устройства в реальном времени
-- 🎮 **Управлять** реле и параметрами устройства удаленно
-- 📈 **Просматривать** исторические данные и графики
-- 🔔 **Получать** push-уведомления о событиях
-- 🔐 **Безопасно** подключаться через JWT токены
+Мобильное приложение (React Native / Expo) позволяет:
+- 📊 **Мониторить** состояние устройства в реальном времени (MQTT live telemetry)
+- 🎮 **Управлять** реле и режимами устройства удалённо
+- 📜 **Просматривать** журнал событий (канал MQTT `watersystem/logs`)
+- 🔔 **Получать** push-уведомления о событиях (Expo)
+- 🔐 **Защитить** доступ 4-значным PIN-кодом
+
+> Вход по аккаунту (JWT/LoginScreen) не используется: приложение работает только с PIN,
+> а сетевые операции — через MQTT и REST API. `LoginScreen` в проекте оставлен как deprecated
+> и не подключён в [`mobile/App.tsx`](App.tsx).
 
 ---
 
@@ -15,128 +19,89 @@
 
 ```
 ┌─────────────────────────────────────────────────────┐
-│         Mobile App (React Native)                   │
+│         Mobile App (React Native / Expo)            │
 │  ─────────────────────────────────────────────────  │
-│  DashboardScreen  │  SettingsScreen  │  LoginScreen │
+│  DashboardScreen │ SettingsScreen │ LogsScreen │ Pin │
 └─────────────────────────────────────────────────────┘
                         │
-                        ▼
-┌─────────────────────────────────────────────────────┐
-│  API Services & WebSocket                          │
-│  (src/services/api.ts, websocket.ts)              │
-└─────────────────────────────────────────────────────┘
-                        │
-                        ▼
-┌─────────────────────────────────────────────────────┐
-│         Backend API Server (Node.js/Express)       │
-│         http://192.168.3.13/api                    │
-└─────────────────────────────────────────────────────┘
+          ┌─────────────┴───────────────┐
+          ▼                             ▼
+┌───────────────────────┐   ┌───────────────────────────┐
+│ MQTT over WSS         │   │ REST API (axios)          │
+│ (custom pure-JS client)│   │ backend / устройство      │
+└───────────────────────┘   └───────────────────────────┘
                         │
                         ▼
 ┌─────────────────────────────────────────────────────┐
 │        ESP32 WatersysPro Device                     │
-│   (WiFi + MQTT + реле + датчики)                   │
+│   (WiFi + MQTT + реле + датчики)                    │
 └─────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 📡 API Endpoints
+## 🎨 Экраны приложения
 
-### Аутентификация
-```
-POST /api/auth/login
-  { email, password }
-  ✓ Возвращает JWT токен
+### DashboardScreen — главная панель
+- Статус подключения и MQTT live telemetry
+- Состояние реле (насосы, аэрация, озон, фильтр, промывка) и уровней баков
+- Управление реле (ручной режим / автоматический)
+- При получении телеметрии IP устройства сохраняется в глобальный контекст (`AppContext.deviceIp`)
 
-POST /api/auth/register  
-  { email, password }
-  ✓ Регистрация нового пользователя
-```
+### SettingsScreen — настройки
+- Параметры подключения к серверу и MQTT
+- Настройки push-уведомлений (регистрация Expo push-токена)
+- Смена PIN-кода
+- Безопасное хранение кредов (expo-secure-store)
 
-### Устройства
-```
-GET /api/devices
-  ✓ Список всех доступных устройств
+### LogsScreen — журнал событий
+- Автоматическая подписка на MQTT-топик `watersystem/logs` (последние ~30 событий)
+- Подписка на `watersystem/logs/event` — новые события в реальном времени
+- Кнопка «Открыть веб-интерфейс» — открывает web UI устройства в браузере
+  (IP берётся из `AppContext.deviceIp`, установленного на Dashboard)
 
-GET /api/status/{deviceId}
-  ✓ Текущее состояние устройства
-  ✓ Температура, давление, влажность и т.д.
-```
+### PinScreen — защита доступа
+- Ввод 4-значного PIN-кода
 
-### Управление
-```
-POST /api/command/{deviceId}
-  { command: "relay_on", relay: 1 }
-  ✓ Отправить команду на устройство
-```
+---
 
-### История и аналитика
-```
-GET /api/history/{deviceId}?days=7
-  ✓ Исторические данные за 7 дней
+## 📡 MQTT-контракт
 
-GET /api/history-aggregate/{deviceId}?metric=pressure&days=7
-  ✓ Агрегированные данные (средние значения)
-```
+Топик-база по умолчанию — `watersystem`.
 
-### Push-уведомления
-```
-POST /api/push/register
-  { token: "expo_push_token" }
-  ✓ Регистрация для получения push-уведомлений
-```
+| Назначение | Топик |
+|-----------|-------|
+| Телеметрия | `watersystem/telemetry` |
+| Состояние | `watersystem/state` |
+| Присутствие | `watersystem/status` |
+| Журнал (пакет) | `watersystem/logs` |
+| Новое событие | `watersystem/logs/event` |
+| Команды | `watersystem/cmd/<target>` (QoS 1) |
+
+Поддерживаемые цели команд: `pump1`, `pump2`, `aeration`, `ozone`, `filter`, `backwash`,
+`set_mode` (manual/auto), `reset_emergency`, `getlogs`, `restart_cycle`.
+
+> `restart_cycle` принудительно перезапускает автоматику с начала цикла
+> (только в автоматическом режиме и вне аварии).
 
 ---
 
 ## 🔧 Конфигурация
 
 ### Подключение к серверу
+В [`mobile/src/services/api.ts`](src/services/api.ts) указан адрес backend. Замените его
+на адрес вашего сервера/устройства перед сборкой:
 
-В `src/services/api.ts` указан адрес сервера:
 ```typescript
-const API_URL = 'http://192.168.3.13:80/api';
+const API_URL = 'http://192.168.3.13/api';
+// production:
+// const API_URL = 'https://api.yourdomain.com/api';
 ```
 
-**Измените IP адрес если применимо:**
-```typescript
-// Для локального тестирования
-const API_URL = 'http://192.168.1.100:3000/api';
-
-// Для production
-const API_URL = 'https://api.yourdomain.com/api';
-```
-
-### Безопасность
-
-✅ Все запросы автоматически добавляют JWT токен в заголовок:
-```
-Authorization: Bearer <token>
-```
-
-✅ Временный лимит на запросы: 8 секунд
-
----
-
-## 🎨 Интерфейс приложения
-
-### DashboardScreen - Главная панель
-- Статус подключения к устройству
-- Текущие показатели (температура, давление и т.д.)
-- Графики за последние 24 часа
-- Кнопки управления реле
-- Индикаторы событий
-
-### SettingsScreen - Настройки
-- Текущий пользователь
-- Настройки push-уведомлений
-- Параметры подключения
-- Кнопка выхода
-
-### LoginScreen - Вход
-- Email и пароль
-- Кнопка регистрации
-- Ссылка на восстановление пароля
+### MQTT
+Параметры брокера задаются в настройках приложения (сервисы
+[`mobile/src/services/mqttService.ts`](src/services/mqttService.ts) /
+[`mqttClient.ts`](src/services/mqttClient.ts)).
 
 ---
 
@@ -145,30 +110,23 @@ Authorization: Bearer <token>
 ### 1. Первый запуск
 ```
 1. Запустите приложение
-2. Зарегистрируйтесь или авторизуйтесь
-3. Разрешите push-уведомления
-4. Перейдите на DashboardScreen
-5. Начните управлять устройством
+2. Задайте PIN-код
+3. Настройте адрес сервера и MQTT в Settings
+4. Разрешите push-уведомления
+5. Перейдите на Dashboard и проверьте телеметрию
 ```
 
 ### 2. Мониторинг
-- Просмотр текущих значений в реальном времени
-- Прокрутка вниз для увеличения графиков
-- Выбор периода для анализа (7, 30, 90 дней)
+- Текущие значения обновляются в реальном времени через MQTT
+- Управление реле кнопками на дашборде (в ручном режиме)
 
-### 3. Управление
-- Нажимайте кнопки для отправки команд
-- Примеры команд:
-  ```json
-  { "command": "relay_on", "relay": 1 }
-  { "command": "relay_off", "relay": 1 }
-  { "command": "set_config", "param": "max_pressure", "value": 40 }
-  ```
+### 3. Просмотр логов
+- Откройте LogsScreen — события приходят по MQTT автоматически
+- Для полного интерфейса нажмите «Открыть веб-интерфейс»
 
 ### 4. Уведомления
-- Получайте оповещения о критических состояниях
-- Уведомления приходят через Expo Push Notifications
-- Все уведомления логируются в истории
+- Оповещения о критических состояниях приходят через Expo Push
+- Токен регистрируется на backend (см. [`mobile/FCM_SETUP_RU.md`](FCM_SETUP_RU.md))
 
 ---
 
@@ -176,6 +134,8 @@ Authorization: Bearer <token>
 
 ### Для тестирования (Expo Go)
 ```bash
+cd mobile
+npm install
 npm start
 # Отсканируйте QR-код в Expo Go
 ```
@@ -187,129 +147,48 @@ eas login
 eas build -p android
 ```
 
-### Docker развертывание backend
+Windows-скрипт: `mobile\build-apk.bat`. Подробнее — [`mobile/BUILD.md`](BUILD.md).
+
+### Docker-развёртывание backend
 ```bash
 docker-compose up -d
 ```
-
-Backend запустится на `http://localhost:3000/api`
+Backend запустится на `http://localhost:3000`.
 
 ---
 
 ## 🔐 Безопасность
 
-### JWT Токены
-- Автоматически добавляются во все запросы
-- Хранятся в глобальной переменной (temp session)
-- Проверяются на backend
-
-### Шифрование
-- HTTPS рекомендуется для production
-- WebSocket может использовать WSS
-
-### CORS
-- Backend должен разрешать мобильное приложение
-- Проверьте CORS headers в nginx.conf
-
----
-
-## 🧪 Примеры использования API
-
-### Пример 1: Получить статус
-```typescript
-import ApiService from './services/api';
-
-const status = await ApiService.getStatus('device_001');
-console.log(status);
-// {
-//   temperature: 23.5,
-//   humidity: 45,
-//   pressure: 35.2,
-//   relay_1_state: 1,
-//   ...
-// }
-```
-
-### Пример 2: Отправить команду
-```typescript
-const response = await ApiService.sendCommand('device_001', {
-  command: 'relay_on',
-  relay: 1
-});
-```
-
-### Пример 3: Получить историю
-```typescript
-const history = await ApiService.getHistory('device_001', 7); // 7 дней
-// [
-//   { timestamp: 1678...., temperature: 23.5, ... },
-//   { timestamp: 1678...., temperature: 23.6, ... },
-//   ...
-// ]
-```
-
-### Пример 4: Подписаться на WebSocket события
-```typescript
-import { WebSocketService } from './services/websocket';
-
-const ws = new WebSocketService('ws://192.168.3.13:8080');
-ws.on('device_update', (data) => {
-  console.log('Обновление:', data);
-});
-```
-
----
-
-## 📊 Графики и аналитика
-
-Приложение использует **Victory Native** для графиков:
-- Линейные графики для температуры и давления
-- Столбчатые диаграммы для статистики
-- Интерактивные графики с подсказками
-- Масштабирование и прокрутка
+- PIN-код защищает доступ к приложению
+- Секреты хранятся в защищённом хранилище (`expo-secure-store`)
+- HTTPS/WSS рекомендуется для production
+- Backend ограничивает CORS allowlist-ом (`ALLOWED_ORIGINS`)
 
 ---
 
 ## 🆘 Troubleshooting
 
-### "Cannot connect to device"
-1. Проверьте IP адрес сервера в api.ts
-2. Убедитесь что сервер запущен
-3. Проверьте firewall правила
-4. Перезапустите приложение (npm start)
+### «Cannot connect to device»
+1. Проверьте адрес сервера в `api.ts`
+2. Убедитесь, что сервер и MQTT-брокер запущены
+3. Проверьте правила firewall
 
-### "Invalid token"
-1. Выйдите из приложения
-2. Авторизуйтесь заново
-3. Проверьте backend логи
+### «MQTT disconnected»
+1. Проверьте параметры брокера (адрес, порт, учётные данные)
+2. Убедитесь, что устройство публикует телеметрию
+3. Проверьте proxy/firewall для WebSocket
 
-### "WebSocket disconnected"
-1. Проверьте WebSocket URL
-2. Убедитесь что backend поддерживает WebSocket
-3. Проверьте proxy/firewall
-
-### "Push notifications not working"
-1. Проверьте что разрешены уведомления в ОС
-2. Убедитесь что токен зарегистрирован на backend
-3. Проверьте Expo Push Notification сервис
+### «Push notifications not working»
+1. Проверьте разрешение уведомлений в ОС
+2. Убедитесь, что push-токен зарегистрирован на backend
+3. Проверьте настройку Firebase — [`mobile/FCM_SETUP_RU.md`](FCM_SETUP_RU.md)
 
 ---
 
 ## 📚 Дополнительно
 
-- Исходный код: `/mobile` папка
-- Backend: `/backend` папка
-- Документация ESP32: `/docs` папка
-- Примеры сценариев: `/scripts` папка
-
----
-
-## 🎓 Что дальше?
-
-1. ✅ Собрать APK
-2. ✅ Протестировать на реальном устройстве
-3. ✅ Добавить иконку приложения
-4. ✅ Публиковать в Google Play Store (опционально)
-5. ✅ Настроить push-уведомления в production
-6. ✅ Добавить двухфакторную аутентификацию
-
+- Исходный код приложения: [`mobile/`](.)
+- Точка входа: [`mobile/README.md`](README.md)
+- Сборка APK: [`mobile/BUILD.md`](BUILD.md)
+- Push (FCM): [`mobile/FCM_SETUP_RU.md`](FCM_SETUP_RU.md)
+- Архитектура системы: [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md)

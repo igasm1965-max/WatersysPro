@@ -70,7 +70,7 @@
 - **Owner**: DevOps + QA + Docs
 - **Estimate**: 0.5d
 - **Status**: Done
-- **Files**: `docs/PRODUCTION_RELEASE_CHECKLIST.md`, `docs/archive/PRODUCTION_HARDENING_TRACKER.md`, `docs/SMOKE_RESULTS_2026-10-15.md`
+- **Files**: `docs/PRODUCTION_RELEASE_CHECKLIST.md`, `docs/archive/PRODUCTION_HARDENING_TRACKER.md`, `docs/archive/SMOKE_RESULTS_2026-10-15.md`
 - **DoD**:
   - Добавлен и используется pre-release checklist (`docs/PRODUCTION_RELEASE_CHECKLIST.md`).
   - Перед релизом фиксируются результаты: build, smoke, secret-scan (2026-10-15).
@@ -177,7 +177,7 @@
 - 2026-09-08: **P1.2 Done** — разделены `/api/health` (liveness) и `/api/ready` (readiness: DB + MQTT); `/api/auth/register` закрыт флагом `ALLOW_REGISTRATION` (по умолчанию выключен); пустой `MQTT_BROKER` обрабатывается заглушкой без падения; `usesCleartextTraffic=false` и HTTPS-URL в мобильном приложении.
 - 2026-10-15: **P0.3 Done** — admin-token принимается только из заголовка `x-admin-token`; чтение из query/body убрано (`backend/src/server.js`).
 - 2026-10-15: **P0.4 Done** — CORS ограничен allowlist-ом `ALLOWED_ORIGINS` из env (wildcard не используется).
-- 2026-10-15: **P0.5 Done** — закрыт release security gate; smoke-проверки зафиксированы в `docs/SMOKE_RESULTS_2026-10-15.md` (5/5 pass).
+- 2026-10-15: **P0.5 Done** — закрыт release security gate; smoke-проверки зафиксированы в `docs/archive/SMOKE_RESULTS_2026-10-15.md` (5/5 pass).
 - 2026-10-15: **P1.1 Done** — CI pipeline в `.github/workflows/ci.yml`: сборка firmware (`esp32dev`+`esp32dev-prod`), backend smoke, typecheck mobile.
 - 2026-10-15: **P1.3 Done** — rate-limit на auth (5/15мин) и команды (30/мин); аудит в `audit_log` (`remote_api`/`jwt_api`/`auth`).
 - 2026-10-15: Создан и запушен тег релиза `v1.3.5`; открыты чек-лист `docs/PRODUCTION_RELEASE_CHECKLIST.md`.

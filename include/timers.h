@@ -37,7 +37,7 @@ void applyWatchdogSetting();
 /// Инициализация I2C шины
 void initI2C();
 
-/// Инициализация файловой системы SPIFFS
+/// Инициализация файловой системы (LittleFS)
 void initSPIFFS();
 
 // ============ ТАЙМЕРЫ ============

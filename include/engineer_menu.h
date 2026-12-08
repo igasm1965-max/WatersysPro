@@ -107,7 +107,7 @@ void clearMqttSettings();
 // Test publish
 void testMqttPublish();
 
-/// Event Log settings (select which event types are persisted to SPIFFS)
+/// Event Log settings (select which event types are persisted to SD)
 void showEventLogSettings();
 
 
