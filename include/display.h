@@ -49,24 +49,6 @@ void displayFilterWashInfo();
 
 // ============ МЕНЮ ============
 
-/// Вход в режим меню
-void enterMenu();
-
-/// Выход из режима меню
-void exitMenu();
-
-/// Обработка меню
-void handleMenu();
-
-/// Отображение меню
-void displayMenu();
-
-/// Обновление отображения меню
-void updateMenuDisplay();
-
-/// Обработка выбора в меню
-void handleMenuSelection();
-
 /// Простое меню
 int showMenuESP32(const void* menu, int menuLength, int startIndex = 0);
 
@@ -75,14 +57,5 @@ int inputValESP32(const char* title, int minVal, int maxVal, int initialVal);
 
 /// Получение выбранного пункта меню
 int getSelectedMenuItem();
-
-/// Вход в режим меню с сохранением состояния
-void enterMenuMode();
-
-/// Выход из режима меню с восстановлением состояния
-void exitMenuMode();
-
-/// Безопасное выполнение операции в меню
-void safeMenuOperation();
 
 #endif // DISPLAY_H

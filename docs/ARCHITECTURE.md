@@ -73,7 +73,7 @@
 | Restart Cycle | ✅ Работает | LCD / HTTP / WS / MQTT, только в автоматическом режиме |
 | Wi-Fi Manager | ✅ Работает | Политика AP always-on, STA с backoff, диагностика AP/STA |
 | NTP Sync | ✅ Работает | 3 NTP сервера, часовой пояс |
-| OTA Updates | ✅ Работает | С паролем |
+| OTA Updates | ✅ Работает | ArduinoOTA (push, пароль) + локально: Web UI / SD |
 | Watchdog | ✅ Работает | 60s, рантайм-тумблер в инженерном меню |
 | Flash Usage | ⚠️ ~95% | Мало места для новых функций |
 | RAM Usage | ✅ Низкое | Достаточно |
@@ -91,7 +91,7 @@
 | JWT Auth | ✅ Работает | Login/register |
 | Push Notifications | ✅ Работает | Expo push tokens |
 | SQL Migrations | ✅ Работает | Авто-применение |
-| Firmware OTA | ✅ Работает | /api/firmware/latest |
+| Firmware OTA | ✅ Частично | Сервер: `/api/firmware/latest` (версия+SHA256); устройство: `/api/firmware_upload`, `/api/firmware_from_sd` |
 
 ### Mobile App (React Native / Expo)
 | Компонент | Статус | Примечание |

@@ -754,6 +754,34 @@
       margin-top: 8px;
     }
 
+    /* Фильтр по группам событий и цветовая подсветка тегов */
+    #logFilters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 8px;
+      font-size: 0.8rem;
+      color: var(--text-soft);
+    }
+    #logFilters label {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+    }
+    #logView .log-line {
+      white-space: pre-wrap;
+      word-break: break-word;
+      padding: 1px 0;
+    }
+    #logView .tag {
+      font-weight: 600;
+    }
+    .tag-auto { color: #38bdf8; }
+    .tag-net  { color: #34d399; }
+    .tag-sys  { color: #cbd5e1; }
+    .tag-alrm { color: #f87171; }
+
     a {
       color: #38bdf8;
       text-decoration: none;
@@ -1076,8 +1104,43 @@
               <button class="btn-danger btn-sm" onclick="clearLogs()">Clear logs</button>
             </div>
             <pre id="logMsg"></pre>
+            <div id="logFilters" style="display:none;">
+              <label><input type="checkbox" class="logFilterChk" value="AUTO" checked> Автоматика</label>
+              <label><input type="checkbox" class="logFilterChk" value="NET" checked> Сеть</label>
+              <label><input type="checkbox" class="logFilterChk" value="SYS" checked> Системные</label>
+              <label><input type="checkbox" class="logFilterChk" value="ALRM" checked> Аварии</label>
+            </div>
             <pre id="logView" style="display:none;"></pre>
             <pre id="sdList" style="display:none;"></pre>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Прошивка / OTA -->
+    <div class="layout-grid-pair">
+      <section class="card">
+        <div class="card-inner">
+          <div class="card-header">
+            <div class="card-title-block">
+              <div class="card-title"><span class="dot"></span> Обновление прошивки</div>
+              <div class="card-subtitle">Загрузка .bin из браузера или с SD-карты</div>
+            </div>
+            <div class="card-badge">OTA</div>
+          </div>
+          <div class="card-body">
+            <div class="hint-text">Текущая версия: <strong id="fwCurrentVersion">—</strong></div>
+            <div class="field-grid">
+              <div class="field-label">Файл прошивки (.bin)</div>
+              <div><input id="fwFile" type="file" accept=".bin"></div>
+            </div>
+            <div class="btn-row-wrap">
+              <button class="btn-primary" onclick="uploadFirmware()">Обновить из файла</button>
+              <button class="btn-outline btn-sm" onclick="updateFirmwareFromSd()">Обновить из SD (/firmware.bin)</button>
+            </div>
+            <progress id="fwProgress" value="0" max="100" style="width:100%; display:none;"></progress>
+            <div class="section-footer-note">Во время обновления реле отключаются, устройство перезагружается. Не выключайте питание.</div>
+            <pre id="fwMsg"></pre>
           </div>
         </div>
       </section>
@@ -1181,6 +1244,7 @@
     if (settings) settings.style.display = 'block';
     loadMqtt();
     loadTimezone();
+    loadFirmwareVersion();
   }
 
   function closeSettingsPage() {
@@ -1577,6 +1641,10 @@
             const msg = document.getElementById('msg');
             msg.innerText = 'Clients:' + j.wsClients + ' Heap:' + j.freeHeap;
             setTimeout(()=>{ msg.innerText = ''; }, 3000);
+          } else if (j.type === 'logs') {
+            // Устройство сообщило о новом событии журнала — мгновенно обновляем
+            // окно логов (push), без ожидания резервного опроса.
+            if (logViewOpen) refreshLogView();
           } else if (j.responseTo) {
             const msg = document.getElementById('msg');
             msg.innerText = (j.message ? j.message : JSON.stringify(j));
@@ -1650,7 +1718,9 @@
       return;
     }
     const payload = { ssid: document.getElementById('ssid').value,
-                      pass: document.getElementById('pass').value };
+                      pass: document.getElementById('pass').value,
+                      // admin token as a fallback when the settings session is stale/expired
+                      token: settingsAdminToken };
     fetch('/api/wifi', {
       method:'POST',
       headers:{'Content-Type':'application/json','X-Settings-Session': settingsSessionId},
@@ -1701,8 +1771,9 @@
       secure: document.getElementById('mqtt_secure').checked,
       tls_port: parseInt(document.getElementById('mqtt_tls_port').value) || 8883,
       insecure: document.getElementById('mqtt_insecure').checked,
-      will: document.getElementById('mqtt_will').checked
-    // no admin token field anymore
+      will: document.getElementById('mqtt_will').checked,
+      // admin token as a fallback when the settings session is stale/expired
+      token_admin: settingsAdminToken
     };
     fetch('/api/mqtt', {
       method:'POST',
@@ -1768,6 +1839,60 @@
     }
   }
 
+  // ---- Firmware OTA (обновление прошивки) ----
+  function setFwMsg(text){
+    var el = document.getElementById('fwMsg');
+    if (el) el.innerText = text || '';
+  }
+
+  async function loadFirmwareVersion(){
+    try {
+      const r = await fetch('/status');
+      if (!r.ok) return;
+      const j = await r.json();
+      const el = document.getElementById('fwCurrentVersion');
+      if (el && j && j.version) el.textContent = j.version;
+    } catch (e) { /* ignore */ }
+  }
+
+  function uploadFirmware(){
+    if (!settingsSessionId) { setUiMessage('Сначала откройте Settings и введите мастер токен'); return; }
+    var inp = document.getElementById('fwFile');
+    if (!inp || !inp.files || inp.files.length === 0) { setFwMsg('Выберите файл прошивки (.bin)'); return; }
+    var file = inp.files[0];
+    if (!confirm('Начать обновление прошивки? Устройство отключит реле и перезагрузится.')) return;
+    var prog = document.getElementById('fwProgress');
+    if (prog) { prog.style.display = 'block'; prog.value = 0; }
+    setFwMsg('Загрузка... ' + file.name + ' (' + Math.round(file.size/1024) + ' КБ)');
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/firmware_upload');
+    xhr.setRequestHeader('X-Settings-Session', settingsSessionId);
+    xhr.upload.onprogress = function(e){
+      if (e.lengthComputable && prog) { prog.value = Math.round(e.loaded * 100 / e.total); }
+    };
+    xhr.onload = function(){
+      var ok = xhr.status >= 200 && xhr.status < 300;
+      setFwMsg(ok ? 'Прошивка принята. Устройство перезагружается…' : ('Ошибка обновления: HTTP ' + xhr.status + ' ' + xhr.responseText));
+    };
+    xhr.onerror = function(){ setFwMsg('Ошибка сети при загрузке прошивки'); };
+    var fd = new FormData();
+    fd.append('file', file, file.name);
+    xhr.send(fd);
+  }
+
+  async function updateFirmwareFromSd(){
+    if (!settingsSessionId) { setUiMessage('Сначала откройте Settings и введите мастер токен'); return; }
+    if (!confirm('Прошить /firmware.bin с SD-карты? Устройство отключит реле и перезагрузится.')) return;
+    setFwMsg('Прошивка с SD...');
+    try {
+      const r = await fetch('/api/firmware_from_sd', { method: 'POST', headers: { 'X-Settings-Session': settingsSessionId } });
+      const t = await r.text();
+      setFwMsg(r.ok ? 'Прошивка принята. Устройство перезагружается…' : ('Ошибка: HTTP ' + r.status + ' ' + t));
+    } catch (e) {
+      setFwMsg('Ошибка сети: ' + e);
+    }
+  }
+
   // Load MQTT settings on page load
   // If WebSocket is not available/open, start polling fallback so UI stays in sync.
   // Settings data is loaded only after successful admin token check in openSettingsPage().
@@ -1799,6 +1924,35 @@
   let logViewOpen = false;
   let logViewInterval = null;
   let logViewBusy = false;
+  let lastLogText = '';
+
+  // Определяет группу строки журнала по тегу [AUTO]/[NET]/[SYS]/[ALRM]
+  function logGroupOf(line){
+    if (line.indexOf('[AUTO]') !== -1) return 'AUTO';
+    if (line.indexOf('[NET]')  !== -1) return 'NET';
+    if (line.indexOf('[ALRM]') !== -1) return 'ALRM';
+    if (line.indexOf('[SYS]')  !== -1) return 'SYS';
+    return 'SYS';
+  }
+
+  // Отрисовка журнала с фильтрацией по группам и цветовой подсветкой тегов
+  function renderLogs(text){
+    lastLogText = text;
+    const box = document.getElementById('logView');
+    const enabled = {};
+    document.querySelectorAll('.logFilterChk').forEach(function(cb){ enabled[cb.value] = cb.checked; });
+    const html = [];
+    text.split('\n').forEach(function(raw){
+      if (raw === '') return;
+      const g = logGroupOf(raw);
+      if (enabled[g] === false) return;
+      let esc = raw.replace(/&/g,'&').replace(/</g,'<').replace(/>/g,'>');
+      esc = esc.replace(/\[(AUTO|NET|SYS|ALRM)\]/, '<span class="tag tag-' + g.toLowerCase() + '">[$1]</span>');
+      html.push('<div class="log-line">' + esc + '</div>');
+    });
+    box.innerHTML = html.join('') || '(no events)';
+  }
+
   async function refreshLogView(){
     // Не накладываем запросы и не дёргаем устройство, когда вкладка скрыта
     if (logViewBusy || document.hidden) return;
@@ -1806,34 +1960,42 @@
     try {
       const r = await fetch('/logs.txt');
       if (r.ok) {
-        const text = await r.text();
-        document.getElementById('logView').innerText = text;
+        renderLogs(await r.text());
       }
     } catch(e) { console.warn('refreshLogView error', e); }
     finally { logViewBusy = false; }
   }
   async function viewLogs(){
     const pre = document.getElementById('logView');
+    const filters = document.getElementById('logFilters');
     if (!logViewOpen) {
       if (logViewBusy) return;
       logViewBusy = true;
       try {
         const r = await fetch('/logs.txt');
         if (r.ok) {
-          pre.innerText = await r.text();
+          renderLogs(await r.text());
           pre.style.display = 'block';
+          if (filters) filters.style.display = 'flex';
           logViewOpen = true;
-          // 30 с вместо 5 с: заметно снижает нагрузку на устройство
-          logViewInterval = setInterval(refreshLogView, 30000);
+          // Новые события приходят по WebSocket мгновенно (push). Этот опрос —
+          // резервный (если WS недоступен); 60 с, чтобы не нагружать устройство.
+          logViewInterval = setInterval(refreshLogView, 60000);
         }
       } catch(e) { console.warn('viewLogs error', e); }
       finally { logViewBusy = false; }
     } else {
       pre.style.display = 'none';
+      if (filters) filters.style.display = 'none';
       logViewOpen = false;
       if (logViewInterval) { clearInterval(logViewInterval); logViewInterval = null; }
     }
   }
+
+  // Перерисовка журнала при изменении фильтра групп
+  document.querySelectorAll('.logFilterChk').forEach(function(cb){
+    cb.addEventListener('change', function(){ if (logViewOpen && lastLogText) renderLogs(lastLogText); });
+  });
 
   // Clear logs (requires admin token)
   async function exportLogs(){
@@ -1874,7 +2036,7 @@
       const resp = await fetch('/api/logs', {
         method: 'POST',
         headers: {'Content-Type':'application/json', 'X-Settings-Session': settingsSessionId},
-        body: JSON.stringify({action: 'clear'})
+        body: JSON.stringify({action: 'clear', token: settingsAdminToken})
       });
       const j = await resp.json();
       const lm = document.getElementById('logMsg'); lm.innerText = JSON.stringify(j); setTimeout(()=>{ lm.innerText=''; }, 3000);
@@ -1920,7 +2082,7 @@
       setTimeout(()=>{ msg.innerText=''; }, 3000);
       return; 
     }
-    const payload = { timezone: tz };
+    const payload = { timezone: tz, token: settingsAdminToken };
     fetch('/api/timezone', {
       method:'POST',
       headers:{'Content-Type':'application/json', 'X-Settings-Session': settingsSessionId},

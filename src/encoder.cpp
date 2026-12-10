@@ -14,6 +14,7 @@
 #include "timers.h"
 #include "utils.h"
 #include "state_machine.h"
+#include "prefs.h"
 
 // Faster, ISR-safe GPIO + timer access
 #include "driver/gpio.h"
@@ -284,7 +285,6 @@ void updateInfoScreen() {
   extern int tank1Level, tank2Level;
   extern TankParams tank1, tank2;
   extern SystemFlags flags;
-  extern unsigned long filterOperationStartTime;
   extern uint32_t filterCleaningInterval;
   
   if (infoScreenIndex == 0) {
@@ -366,16 +366,13 @@ void updateInfoScreen() {
     
     // Строка 2: F.Wash таймер (позиция 16, 4 символа)
     lcd.setCursor(16, 2);
-    if (filterCleaningInterval == 0 || filterOperationStartTime == 0) {
+    if (filterCleaningInterval == 0) {
       lcd.print("--d ");
     } else if (flags.filterCleaningNeeded) {
       lcd.print("NOW!");
     } else {
-      unsigned long cleaningPeriodMs = filterCleaningInterval * 1000UL;
-      unsigned long elapsed = millis() - filterOperationStartTime;
-      if (elapsed > cleaningPeriodMs) elapsed = cleaningPeriodMs;
-      unsigned long remaining = (cleaningPeriodMs > elapsed) ? (cleaningPeriodMs - elapsed) : 0;
-      unsigned long days = remaining / 1000UL / 86400UL;
+      uint32_t remainingSec = getFilterPeriodRemainingSeconds();
+      unsigned long days = remainingSec / 86400UL;
       if (days > 99) {
         lcd.print(">99d");
       } else {
@@ -518,14 +515,18 @@ void onEncoderRight() {
     extern void turnOffAllRelays();
     turnOffAllRelays();
     
-    esp_task_wdt_delete(NULL);  // Отключаем WDT на время блокирующего меню
+    // НЕ снимаем задачу loop с TWDT: циклы меню (showMenu/inputVal/инфо-экраны)
+    // регулярно вызывают WDT_RESET() и кормят watchdog. Прежнее снятие/возврат
+    // подписки приводило к ложному Task watchdog reset при выключенном тумблере
+    // (см. applyWatchdogSetting/wdtReset в timers.cpp).
     runMenu(mainMenu, mainMenuLength, mkRoot);
-    esp_task_wdt_add(NULL);     // Включаем WDT обратно
-    esp_task_wdt_reset();
     
-    // Очистим возможные накопленные шаги энкодера, чтобы избежать «прилипания» поворота после выхода
+    // Очистим накопленные шаги энкодера и ISR-флаг кнопки, чтобы после выхода
+    // не «дожималось» нажатие (иначе вместо главного экрана открывался
+    // inFilterWashInfo) и не «прилипал» поворот.
     extern int readEncoderDelta();
     readEncoderDelta();
+    encoderButtonPressed = false;
 
     // Восстанавливаем состояния реле при выходе из меню
     extern void applyStateOutputs(SystemState state);
@@ -676,10 +677,16 @@ void waitForButtonRelease() {
 void checkMenuIdleTimeout() {
   extern SystemFlags flags;
   extern unsigned long menuIdleTimerStart;
+  extern unsigned long loopStartTime;
   
   if (flags.inMenu) {
     if (hasIntervalElapsed(menuIdleTimerStart, MAX_MENU_TIME)) {
       flags.inMenu = false;
+      // Единообразный выход из меню по таймауту: сбрасываем loopStartTime,
+      // чтобы checkForHang() не сработал ложно, и очищаем энкодер/кнопку.
+      loopStartTime = millis();
+      encoderPos = 0;
+      encoderButtonPressed = false;
       forceRedisplay();
     }
   }

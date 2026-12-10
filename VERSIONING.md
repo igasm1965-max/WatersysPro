@@ -1,7 +1,7 @@
 # Version Management Guidelines
 
 ## Current Version
-**v1.4.1** (2026-12-08)
+**v1.5.0** (2026-12-08)
 
 ## Versioning Scheme
 This project uses [Semantic Versioning](https://semver.org/):
@@ -44,6 +44,18 @@ Changes:
 git tag -l
 git show vX.Y.Z
 ```
+
+### 5. Сборка релизного бинарника
+
+```bash
+python scripts/make_release.py                 # firmware.bin с версией в имени
+python scripts/make_release.py --merged        # + единый образ для чистой платы
+python scripts/make_release.py --merged --fs   # + образ LittleFS (веб-UI)
+```
+
+Скрипт собирает окружение `esp32dev-prod`, кладёт артефакты в `dist/` под именем
+`WatersysPro_v<версия>_<env>.bin` и рядом пишет `.sha256`. Флаг `--no-build`
+переупаковывает уже собранный `firmware.bin` без повторной сборки.
 
 ## Version Files
 - `VERSION` — Current version number (read by build scripts)

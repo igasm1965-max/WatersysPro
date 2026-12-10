@@ -455,7 +455,7 @@ static void optimizeWiFiMode() {
       WiFi.mode(WIFI_STA);
       apRunning = false;
       Serial.println("[WiFi] AP disabled by policy (ap_always_on=0), STA only mode");
-      saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, 0);
+      saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, SETTING_GENERIC);
     }
   }
 }
@@ -463,7 +463,7 @@ static void optimizeWiFiMode() {
 // Мониторинг качества сигнала Wi-Fi
 static void monitorWiFiSignal() {
   static unsigned long lastRSSICheck = 0;
-  static int lastReportedRSSI = 0;
+  static bool weakSignalActive = false;
   unsigned long now = millis();
   
   // Проверяем не чаще чем раз в 30 секунд
@@ -474,16 +474,18 @@ static void monitorWiFiSignal() {
   
   if (WiFi.status() == WL_CONNECTED) {
     int rssi = WiFi.RSSI();
-    
-    // Логируем только если RSSI изменился значительно (более 5 dBm) или слишком слабый
-    if (abs(rssi - lastReportedRSSI) > 5 || rssi < -75) {
-      lastReportedRSSI = rssi;
-      
-      if (rssi < -75) {
-        Serial.printf("[WiFi] Warning: Weak signal (%d dBm)\n", rssi);
-        // Сохраняем событие в лог для последующего анализа
-        saveEventLog(LOG_WARNING, EVENT_WIFI_WEAK_SIGNAL, rssi);
-      }
+    bool weak = (rssi < -75);
+
+    // Edge-triggered: логируем только переход good->weak, а не каждый опрос,
+    // чтобы не плодить одинаковые записи при постоянно слабом сигнале.
+    if (weak && !weakSignalActive) {
+      weakSignalActive = true;
+      Serial.printf("[WiFi] Warning: Weak signal (%d dBm)\n", rssi);
+      // Сохраняем событие в лог для последующего анализа
+      saveEventLog(LOG_WARNING, EVENT_WIFI_WEAK_SIGNAL, rssi);
+    } else if (!weak && weakSignalActive) {
+      weakSignalActive = false;
+      Serial.printf("[WiFi] Signal recovered (%d dBm)\n", rssi);
     }
   }
 }
@@ -593,7 +595,7 @@ void wifi_setCredentials(const String &ssid, const String &pass) {
   apRecoveryRequested = false;
   staSuspended = false;
   startConnectAttempt();
-  saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, 0);
+  saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, SETTING_GENERIC);
 }
 
 void wifi_clearCredentials() {
@@ -609,7 +611,7 @@ void wifi_clearCredentials() {
   lastAttemptEndMs = millis();
   // Без credentials STA не нужна — работаем в стабильном AP-only режиме.
   enterApOnlyMode("credentials-cleared");
-  saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, 0);
+  saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, SETTING_GENERIC);
 }
 
 WifiState wifi_getState() { return wifiState; }

@@ -1471,27 +1471,14 @@ void editTimeZone() {
       int8_t newTimeZoneOffset = (int8_t)(value - 12);
       int8_t oldTimeZoneOffset = safetySettings.timeZoneOffset;
       
-      // Если часовой пояс изменился, нужно пересчитать время в RTC
+      // Если часовой пояс изменился, пересчитываем RTC через общий
+      // recalculateRTCForTimezone(): он и переводит RTC в новый пояс, и сдвигает
+      // опорную отметку периода промывки на ту же дельту (иначе отсчёт периода
+      // «прыгает» при смене пояса), и логирует событие смены пояса.
       if (newTimeZoneOffset != oldTimeZoneOffset) {
-        extern RTC_DS3231 rtc;
-        extern void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param);
-        
-        // Получаем текущее время из RTC (которое сейчас хранит локальное время в старом поясе)
-        DateTime oldLocalTime = rtc.now();
-        
-        // Преобразуем старое локальное время обратно в UTC
-        // localToUTC доступна из timers.cpp (нужно её объявить как external)
-        extern time_t localToUTC(const DateTime& localTime, int8_t tzOffsetHours);
-        time_t utcTime = localToUTC(oldLocalTime, oldTimeZoneOffset);
-        
-        // Преобразуем UTC в новое локальное время
-        extern DateTime utcToLocal(time_t utcSeconds, int8_t tzOffsetHours);
-        DateTime newLocalTime = utcToLocal(utcTime, newTimeZoneOffset);
-        
-        // Обновляем RTC с новым локальным временем
-        rtc.adjust(newLocalTime);
-        
-        Serial.printf("[Engineer] Timezone changed from %+d to %+d, RTC recalculated\n", 
+        extern void recalculateRTCForTimezone(int8_t oldOffset, int8_t newOffset);
+        recalculateRTCForTimezone(oldTimeZoneOffset, newTimeZoneOffset);
+        Serial.printf("[Engineer] Timezone changed from %+d to %+d, RTC recalculated\n",
                       oldTimeZoneOffset, newTimeZoneOffset);
       }
       
@@ -1505,7 +1492,6 @@ void editTimeZone() {
       preferences.putChar("timezone", safetySettings.timeZoneOffset);
       
       Serial.printf("[Engineer] TimeZone set to %+d hours (saved to Preferences)\n", safetySettings.timeZoneOffset);
-      saveEventLog(LOG_INFO, EVENT_TIMEZONE_CHANGED, safetySettings.timeZoneOffset + 128);  // +128 для сохранения отрицательных значений
       
       flags.displayLocked = 0;
       return;

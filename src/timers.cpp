@@ -68,6 +68,54 @@ uint8_t getCurrentSecond() {
   return getRTCDateTime().second();
 }
 
+// ============ КЭШ ТЕКУЩЕГО RTC-ВРЕМЕНИ (защита I2C от гонок между задачами) ====
+//
+// Шина I2C (Wire) общая для DS3231 (RTC) и LCD и НЕ защищена мьютексом.
+// Если RTC читается из сетевых задач (web/MQTT) параллельно с главным циклом
+// (который в это же время пишет в LCD), транзакции могут перемешиваться, и
+// rtc.now() вернёт «мусорное» время. Для периода промывки это критично: одно
+// завышенное чтение -> elapsed >= периода -> ложная «пора мыть».
+//
+// Решение: RTC читаем ТОЛЬКО из главного цикла (refreshRtcTimeCache, раз в
+// секунду), а все остальные потребители берут значение из кэша getRtcNowCached().
+static volatile uint32_t rtcNowCacheSec = 0;
+static volatile bool rtcNowCacheValid = false;
+static unsigned long rtcCacheLastMs = 0;
+
+/// Обновляет кэш текущего RTC-времени. Вызывать только из главного цикла.
+void refreshRtcTimeCache() {
+  extern RTC_DS3231 rtc;
+  extern SystemFlags flags;
+  if (!flags.rtcInitialized) return;
+
+  unsigned long nowMs = millis();
+  uint32_t nowSec = rtc.now().unixtime();
+
+  // Детектор скачков: сравниваем фактический прирост RTC с ожидаемым по millis().
+  // Расхождение > 30 с означает либо внешнюю коррекцию (NTP/TZ), либо сбой чтения.
+  if (rtcNowCacheValid && rtcCacheLastMs != 0) {
+    int64_t expected = (int64_t)((nowMs - rtcCacheLastMs) / 1000UL);
+    int64_t actual = (int64_t)nowSec - (int64_t)rtcNowCacheSec;
+    int64_t diff = actual - expected;
+    if (diff < 0) diff = -diff;
+    if (diff > 30) {
+      Serial.printf("[RTC] WARNING: time jump detected: actual=%+lld s, expected~%+lld s "
+                    "(prev=%lu, now=%lu)\n",
+                    (long long)actual, (long long)expected,
+                    (unsigned long)rtcNowCacheSec, (unsigned long)nowSec);
+    }
+  }
+
+  rtcNowCacheSec = nowSec;
+  rtcNowCacheValid = true;
+  rtcCacheLastMs = nowMs;
+}
+
+/// Текущее RTC-время (unix, сек) из кэша главного цикла. 0 — кэш ещё не готов.
+uint32_t getRtcNowCached() {
+  return rtcNowCacheValid ? rtcNowCacheSec : 0;
+}
+
 /// Возвращает true, если время истекло с момента startTime
 bool isTimeElapsed(unsigned long& lastTime, unsigned long interval) {
   unsigned long currentTime = millis();
@@ -213,9 +261,21 @@ bool ntpSyncLoop() {
       timeinfo_local.tm_min,
       timeinfo_local.tm_sec
     );
+
+    // Считаем дельту коррекции RTC ДО записи и сдвигаем опорную отметку периода
+    // промывки на ту же величину. Без этого elapsed = (RTC − отметка) «прыгает»
+    // при каждой NTP-синхронизации (особенно если RTC до этого показывал время
+    // сборки прошивки) — фильтр «просит промывку» сразу после подключения.
+    DateTime oldRtc = rtc.now();
+    int64_t rtcDelta = (int64_t)localDateTime.unixtime() - (int64_t)oldRtc.unixtime();
+
     rtc.adjust(localDateTime);
 
-    Serial.println("[NTP] RTC updated with LOCAL time");
+    extern void adjustBackwashTimestamp(int64_t deltaSeconds);
+    adjustBackwashTimestamp(rtcDelta);
+
+    Serial.printf("[NTP] RTC updated with LOCAL time (delta=%+lld s, anchor shifted)\n",
+                  (long long)rtcDelta);
     saveEventLog(LOG_INFO, EVENT_NTP_SYNC_SUCCESS, safetySettings.timeZoneOffset + 128);
 
     ntpSyncActive = false;
@@ -258,7 +318,12 @@ void recalculateRTCForTimezone(int8_t oldOffset, int8_t newOffset) {
   
   // Сохраняем новое локальное время в RTC
   rtc.adjust(newLocal);
-  
+
+  // Сдвигаем отметку последней промывки на ту же дельту, чтобы отсчёт периода
+  // промывки (по RTC) не «прыгал» при смене часового пояса.
+  extern void adjustBackwashTimestampForTimezone(int8_t deltaHours);
+  adjustBackwashTimestampForTimezone((int8_t)(newOffset - oldOffset));
+
   Serial.printf("[Timezone] RTC recalculated: old UTC%+d -> new UTC%+d\n", oldOffset, newOffset);
   Serial.printf("[Timezone] Old local: %04d-%02d-%02d %02d:%02d:%02d\n",
                 currentLocal.year(), currentLocal.month(), currentLocal.day(),
@@ -272,45 +337,60 @@ void recalculateRTCForTimezone(int8_t oldOffset, int8_t newOffset) {
 
 // ============ ИНИЦИАЛИЗАЦИЯ WATCHDOG ============
 
-/// Сброс watchdog таймера с учётом рантайм-настройки.
-/// Если watchdog выключен пользователем — не трогаем TWDT (иначе будет ошибка
-/// "task not found" и перезагрузка невозможна по определению).
+/// Сброс watchdog таймера.
+/// Кормим TWDT ВСЕГДА, независимо от тумблера. Раньше при выключенном
+/// тумблере (flags.watchdogEnabled=0) сброс счётчика не выполнялся, хотя задача
+/// loop могла оставаться подписанной на всё ещё инициализированный TWDT — это
+/// приводило к ложному "Task watchdog reset" (в частности, после выхода из
+/// блокирующего меню). Теперь подписка задачи постоянна, а тумблер управляет
+/// только trigger_panic (см. applyWatchdogSetting).
 void wdtReset() {
-  extern SystemFlags flags;
-  if (flags.watchdogEnabled) {
+  // esp_task_wdt_reset() из задачи, не подписанной на TWDT, пишет в лог
+  // "task not found" (например, из vqtt-задачи). Проверяем подписку, чтобы не
+  // засорять журнал и не выдавать это за реальную ошибку.
+  if (esp_task_wdt_status(NULL) == ESP_OK) {
     esp_task_wdt_reset();
   }
 }
 
 /// Применяет текущую настройку watchdog (safetySettings.watchdogEnabled)
 /// к аппаратному Task Watchdog Timer. Позволяет реально включать/выключать
-/// watchdog из инженерного меню (раньше тумблер был «косметическим», т.к.
-/// использовалась compile-time константа WATCHDOG_ENABLED).
+/// watchdog из инженерного меню.
+///
+/// TWDT держим ВСЕГДА инициализированным, а задачу loop — всегда подписанной.
+/// Тумблер управляет только trigger_panic: при выключении таймаут лишь
+/// логируется, без перезагрузки. Это устраняет прежнюю ошибку, когда
+/// esp_task_wdt_deinit() не мог деинициализировать TWDT ("Tasks/users still
+/// subscribed" — подписки держит ядро Arduino), оставляя его активным в
+/// полу-состоянии; затем выход из меню безусловно подписывал loopTask и
+/// приводил к ложному Task watchdog reset.
 void applyWatchdogSetting() {
   extern SystemFlags flags;
   extern SafetySettings safetySettings;
 
-  if (safetySettings.watchdogEnabled) {
-    uint32_t to = (uint32_t)safetySettings.watchdogTimeout;
-    if (to == 0) to = WDT_TIMEOUT_SECONDS;
-    esp_task_wdt_config_t cfg = {
-        .timeout_ms = to * 1000U,
-        .idle_core_mask = 0,
-        .trigger_panic = true };
-    // ESP-IDF v5 может уже инициализировать TWDT, используем reconfigure
-    esp_err_t err = esp_task_wdt_reconfigure(&cfg);
-    if (err != ESP_OK) {
-      err = esp_task_wdt_init(&cfg);
-    }
-    esp_task_wdt_add(NULL); // Добавляем текущую (loop) задачу
-    flags.watchdogEnabled = 1;
-    Serial.printf("[WDT] Enabled, timeout=%us\n", (unsigned)to);
-  } else {
-    esp_task_wdt_delete(NULL);
-    esp_task_wdt_deinit();
-    flags.watchdogEnabled = 0;
-    Serial.println("[WDT] Disabled (no resets)");
+  uint32_t to = (uint32_t)safetySettings.watchdogTimeout;
+  if (to == 0) to = WDT_TIMEOUT_SECONDS;
+
+  esp_task_wdt_config_t cfg = {
+      .timeout_ms = to * 1000U,
+      .idle_core_mask = 0,
+      .trigger_panic = safetySettings.watchdogEnabled ? true : false };
+  // ESP-IDF v5 может уже инициализировать TWDT — используем reconfigure
+  esp_err_t err = esp_task_wdt_reconfigure(&cfg);
+  if (err != ESP_OK) {
+    err = esp_task_wdt_init(&cfg);
   }
+  // Подписываем текущую (loop) задачу, если она ещё не подписана. Повторный
+  // вызов esp_task_wdt_add(NULL) для уже подписанной задачи возвращает ошибку
+  // ESP_ERR_INVALID_ARG — проверяем статус, чтобы не засорять лог.
+  if (esp_task_wdt_status(NULL) != ESP_OK) {
+    esp_task_wdt_add(NULL);
+  }
+
+  flags.watchdogEnabled = safetySettings.watchdogEnabled ? 1 : 0;
+  Serial.printf("[WDT] %s, timeout=%us\n",
+                safetySettings.watchdogEnabled ? "Enabled" : "Disabled (log only)",
+                (unsigned)to);
 }
 
 /// Инициализирует watchdog таймер
@@ -318,9 +398,11 @@ void initWatchdog() {
   applyWatchdogSetting();
 }
 
-/// Сбрасывает watchdog таймер
+/// Сбрасывает watchdog таймер (безопасно для неподписанных задач)
 void feedWatchdog() {
-  esp_task_wdt_reset();
+  if (esp_task_wdt_status(NULL) == ESP_OK) {
+    esp_task_wdt_reset();
+  }
 }
 
 /// Получает причину последнего сброса
@@ -343,10 +425,22 @@ const char* getResetReason() {
   }
 }
 
-/// Выводит информацию о сбросе в Serial
+/// Возвращает низкоуровневый код причины последнего сброса (esp_reset_reason)
+uint8_t getResetReasonCode() {
+  return (uint8_t)esp_reset_reason();
+}
+
+/// Выводит информацию о сбросе в Serial.
+/// Печатает как высокоуровневую причину ESP-IDF (esp_reset_reason), так и
+/// низкоуровневые коды RTC по обоим ядрам (rtc_get_reset_reason) — это позволяет
+/// надёжно различить Task/Interrupt WDT, Panic и Brownout при диагностике
+/// самопроизвольных перезагрузок (например, при выходе из меню).
 void printResetReason() {
-  // No serial output for clean builds; function retained for API compatibility
-  (void)getResetReason();
+  esp_reset_reason_t reason = esp_reset_reason();
+  Serial.printf("[RESET] Last reset: %s (esp_reset_reason=%d)\n",
+                getResetReason(), (int)reason);
+  Serial.printf("[RESET] rtc_reset_reason CPU0=%d CPU1=%d\n",
+                (int)rtc_get_reset_reason(0), (int)rtc_get_reset_reason(1));
 }
 
 /// Получает информацию по сбросам в структуру (для сохранения)

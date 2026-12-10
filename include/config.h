@@ -85,6 +85,13 @@ using SafeLCD = LiquidCrystal_I2C;
 #define EVENT_WIFI_WEAK_SIGNAL 23 ///< Событие: Слабый сигнал Wi-Fi (RSSI < -75 dBm)
 #define EVENT_WATER_RETREATMENT 24 ///< Событие: вода в баке 1 требует повторной обработки (перекачка заблокирована)
 #define EVENT_RUNTIME_RESTORE_REPEATED 25 ///< Событие: повторные восстановления режима после сбоя питания
+#define EVENT_FIRMWARE_UPDATE_START 26   ///< Событие: начало локального OTA-обновления прошивки (веб/SD)
+#define EVENT_FIRMWARE_UPDATE_SUCCESS 27 ///< Событие: OTA-обновление успешно записано, устройство перезагружается
+#define EVENT_FIRMWARE_UPDATE_FAIL 28    ///< Событие: ошибка локального OTA-обновления прошивки
+#define EVENT_MQTT_DISCONNECTED 29       ///< Событие: потеря связи с MQTT-брокером (один раз за эпизод)
+#define EVENT_MQTT_CONNECTED 30          ///< Событие: восстановление связи с MQTT-брокером (param = простой в минутах)
+#define EVENT_WIFI_DISCONNECTED 31       ///< Событие: потеря подключения Wi-Fi (STA)
+#define EVENT_RESET_REASON 32            ///< Событие: причина последнего сброса (param = код esp_reset_reason)
 
 // ============ PREFERENCES KEYS ============
 #define PREF_KEY_LANG_EN "lang_en"  ///< bool: true=English output, false=Русский
@@ -138,6 +145,10 @@ using SafeLCD = LiquidCrystal_I2C;
 #define SETTING_PUMP_DRY_CONSEC 22
 #define SETTING_WATCHDOG_TOGGLE 24
 #define SETTING_TIMER_BACKWASH 25
+/// Не специфичное изменение настроек (нет конкретного кода настройки) —
+/// используется для общих системных изменений, чтобы не подставлять
+/// некорректное описание (например, "Settling") при param=0.
+#define SETTING_GENERIC 0xFFFF
 
 // ============ КОДЫ РУЧНЫХ ОПЕРАЦИЙ ============
 #define MANUAL_PUMP1_ON 1
@@ -330,8 +341,12 @@ void wdtReset();
 #define PREF_KEY_LOG_FILTER_DEFAULT (LOG_FILTER_WIFI | LOG_FILTER_MANUAL | LOG_FILTER_EMERGENCY | LOG_FILTER_WATCHDOG | LOG_FILTER_SENSOR | LOG_FILTER_SETTINGS | LOG_FILTER_WEB | LOG_FILTER_STATECHANGE | LOG_FILTER_ERRORS)
 
 // ============ ВЕРСИЯ ПРОШИВКИ ============
-/// Актуальная версия прошивки (синхронизировать с файлом VERSION)
-#define FIRMWARE_VERSION "1.4.1"
+/// Версия прошивки. На этапе сборки подставляется из файла VERSION
+/// (см. scripts/pio_version.py, extra_scripts в platformio.ini). Значение
+/// ниже — только fallback, если сборка идёт без extra_scripts.
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION "1.5.4"
+#endif
 
 // ============ КОНСТАНТЫ РЕЛЕ ============
 #define RELAY_PUMP1 0       ///< Реле насоса 1

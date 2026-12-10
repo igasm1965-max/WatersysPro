@@ -1,5 +1,90 @@
 # История изменений
 
+## [1.5.6] - 2026-12-10
+
+### Исправлено (период промывки «прыгал» после NTP / смены часового пояса / ручной установки времени)
+- **Период промывки больше не истекает преждевременно после коррекции времени RTC.** Корень проблемы: опорная отметка последней промывки (`lastBackwashTimestamp`) не сдвигалась при изменении времени RTC. RTC выставляется «скачком» в нескольких местах — NTP-синхронизация ([`ntpSyncLoop()`](src/timers.cpp)), смена часового пояса ([`engineer_menu.cpp`](src/engineer_menu.cpp)), ручная установка даты/времени ([`menu.cpp`](src/menu.cpp)) — но отметку сдвигал только путь смены пояса. В результате `elapsed = RTC_сейчас − отметка` подскакивал, и фильтр «просил промывку» сразу. Подтверждено по boot-логу: RTC стоял на времени сборки 11:07:54, NTP переставил на 12:18:12 → `elapsed = 4324 с > 3600 с` при периоде 1 час.
+- Добавлен общий хелпер [`adjustBackwashTimestamp()`](src/preferences.cpp) — сдвигает опорную отметку на дельту изменения RTC; [`adjustBackwashTimestampForTimezone()`](src/preferences.cpp) стал его тонкой обёрткой.
+- NTP-коррекция ([`ntpSyncLoop()`](src/timers.cpp)) теперь вычисляет дельту RTC до/после записи и сдвигает отметку на ту же величину (лог `[NTP] ... delta=...s, anchor shifted`).
+- Смена часового пояса в инженерном меню переведена на общий [`recalculateRTCForTimezone()`](src/timers.cpp) (сдвигает и RTC, и отметку) вместо дублирующего `rtc.adjust()` без сдвига.
+- Ручная установка времени/даты ([`menu.cpp`](src/menu.cpp)) сдвигает отметку на дельту.
+- [`restoreBackwashTimer()`](src/preferences.cpp) стал устойчивым: если сохранённая отметка оказалась в будущем относительно RTC (после сброса RTC по потере питания), она переустанавливается в текущее RTC-время.
+
+### Исправлено (ошибка Task WDT «task not found»)
+- `esp_task_wdt_reset()` вызывался из задач, не подписанных на TWDT (в т.ч. vqtt-задача), что писало `E task_wdt: ... task not found`. [`wdtReset()`](src/timers.cpp) и [`feedWatchdog()`](src/timers.cpp) теперь проверяют подписку через `esp_task_wdt_status()`, прямой вызов в [`vqtt.cpp`](src/vqtt.cpp) заменён на проверку статуса, а [`applyWatchdogSetting()`](src/timers.cpp) подписывает задачу только если она ещё не подписана.
+
+### Исправлено (гонки на шине I2C между задачами → ложная «пора мыть»)
+- **RTC больше не читается напрямую из сетевых задач.** Шина I2C (`Wire`) общая для DS3231 (RTC) и LCD и не защищена мьютексом. При открытой веб-странице веб-задача часто вызывает [`getFilterPeriodRemainingSeconds()`](src/preferences.cpp) (статус) и [`saveEventLog()`](src/event_logging.cpp) (метка времени), читая RTC параллельно с главным циклом (который в это время пишет в LCD) — транзакции I2C перемешивались, `rtc.now()` возвращал «мусорное» время, `elapsed` скакал и срабатывала ложная «пора мыть».
+- Добавлен кэш текущего RTC-времени ([`refreshRtcTimeCache()`](src/timers.cpp) / [`getRtcNowCached()`](src/timers.cpp)): RTC читается ТОЛЬКО из главного цикла (раз в секунду, [`main.cpp`](src/main.cpp)), а [`getFilterPeriodElapsedSeconds()`](src/preferences.cpp), [`saveBackwashTimestamp()`](src/preferences.cpp) и [`saveEventLog()`](src/event_logging.cpp) берут время из кэша. Сетевые задачи перестали обращаться к I2C.
+- Кэш детектирует и логирует скачки времени (`[RTC] WARNING: time jump detected ...`) — для диагностики внешних коррекций и сбоев чтения.
+- Добавлена диагностика периода промывки в [`updateFilterOperationTime()`](src/state_machine.cpp): периодический лог `[FSM] Filter period: elapsed=...` (раз в 60 с) и `[FSM] Filter cleaning NEEDED: elapsed=... >= interval=...` в момент срабатывания.
+
+## [1.5.5] - 2026-12-10
+
+### Исправлено (сброс таймера промывки при ручной промывке)
+- **Ручная обратная промывка теперь перезапускает отсчёт периода промывки.** Ранее ручная промывка (меню → Manual Control, команда MQTT `backwash`, веб-API `backwash`) только переключала реле и не вызывала [`saveBackwashTimestamp()`](src/preferences.cpp:208), поэтому признак «пора мыть» (`filterCleaningNeeded`) не снимался, и на экране продолжала висеть надпись «NOW!» вместо отсчёта. Добавлен хелпер [`markFilterWashedNow()`](src/preferences.cpp:226): он фиксирует текущее RTC-время как время последней промывки, сохраняет его в NVS и снимает флаг «пора мыть»; вызывается при включении ручной промывки во всех трёх путях ([`menu.cpp`](src/menu.cpp:962), [`vqtt.cpp`](src/vqtt.cpp:297), [`web_server.cpp`](src/web_server.cpp:428)).
+- **Проверено, что период промывки берётся из настройки меню** «Wash period» ([`FilterCleaningPeriodHandler()`](src/menu.cpp:767) → `filterCleaningInterval`), а не из жёсткой константы; 7 суток — лишь значение по умолчанию ([`main.cpp`](src/main.cpp:135)).
+
+## [1.5.4] - 2026-12-10
+
+### Исправлено (таймер периода промывки фильтра)
+- **«Время до следующей промывки» больше не сбрасывается и соответствует календарному времени.** Ранее отсчёт вёлся от `millis()` (uptime) и «переякоривался» при входе в FILTRATION, восстановлении чекпоинта и в сломанном [`restoreBackwashTimer()`](src/preferences.cpp:176) (ветка `else` ставила `filterOperationStartTime = 1`), поэтому при непрерывной работе 16+ ч таймер мог показывать всего ~20 минут. Теперь единый источник истины — RTC-время последней промывки (`lastBackwashTimestamp`): остаток = `период − (сейчас_по_RTC − последняя_промывка)`. Таймер устойчив к перезагрузкам и не зависит от состояния автомата.
+- Убрано переякоривание таймера при входе в FILTRATION ([`src/state_machine.cpp`](src/state_machine.cpp:641)); сброс происходит только при фактическом завершении промывки ([`saveBackwashTimestamp()`](src/preferences.cpp:208)).
+- Проверка необходимости промывки ([`updateFilterOperationTime()`](src/state_machine.cpp:839)) переведена на RTC-время.
+- При смене часового пояса отметка последней промывки сдвигается на ту же дельту ([`adjustBackwashTimestampForTimezone()`](src/preferences.cpp:261)), чтобы период не «прыгал».
+
+### Изменено (единый расчёт периода промывки)
+- Добавлены хелперы [`getFilterPeriodElapsedSeconds()`](src/preferences.cpp:228), [`getFilterPeriodRemainingSeconds()`](src/preferences.cpp:245), [`isFilterPeriodExpired()`](src/preferences.cpp:253); дублирующиеся расчёты заменены на них в LCD ([`encoder.cpp`](src/encoder.cpp:367), [`display.cpp`](src/display.cpp:333)), MQTT ([`vqtt.cpp`](src/vqtt.cpp:870)) и веб-API ([`web_server.cpp`](src/web_server.cpp:237)).
+
+## [1.5.3] - 2026-12-09
+
+### Изменено (Веб-UI: мгновенный вывод логов)
+- **Логи в веб-интерфейсе обновляются почти мгновенно.** Раньше окно «View logs» опрашивало `/logs.txt` раз в 30 с, поэтому новые события появлялись с задержкой до 30 с. Теперь устройство рассылает WebSocket-уведомление `{"type":"logs"}` при каждом новом событии журнала ([`webServerPeriodic()`](src/web_server.cpp) читает счётчик [`getLogVersion()`](src/event_logging.cpp), инкрементируемый в [`saveEventLog()`](src/event_logging.cpp)), а UI по нему сразу обновляет окно ([`refreshLogView()`](data/index.html)). Резервный опрос увеличен до 60 с и оставлен на случай недоступности WebSocket.
+
+### Исправлено (Веб-UI: Clear logs и settings-запросы)
+- **Кнопка «Clear logs» (а также сохранение Wi-Fi/MQTT/часового пояса) больше не падает с `invalid token`.** UI передаёт admin-токен в теле запроса как фолбэк к сессии `X-Settings-Session`, которая хранится в RAM 30 минут и теряется при перезагрузке устройства.
+
+## [1.5.2] - 2026-12-09
+
+### Исправлено (перезагрузка при выходе из меню)
+- **Ложный `Task watchdog reset` при выходе из меню на главный экран.** Причина: при выключенном тумблере watchdog `applyWatchdogSetting()` вызывал `esp_task_wdt_deinit()`, который падал (`Tasks/users still subscribed` — подписки держит ядро Arduino), оставляя TWDT активным; затем выход из меню безусловно подписывал задачу `loopTask` (`esp_task_wdt_add(NULL)`), и, так как флаг watchdog был сброшен, её никто не кормил → сброс по TWDT через ~5 с.
+- **Watchdog-логика переработана** ([`src/timers.cpp`](src/timers.cpp)): TWDT всегда инициализирован, задача loop всегда подписана, `wdtReset()` кормит его всегда; тумблер управляет только `trigger_panic` (выключено = таймаут лишь логируется, без перезагрузки). Убрано снятие/возврат подписки вокруг блокирующего меню ([`src/encoder.cpp`](src/encoder.cpp)); верхнеуровневый сброс в `loop` — без условия ([`src/main.cpp`](src/main.cpp)).
+- **Единообразный выход из меню** ([`src/encoder.cpp`](src/encoder.cpp)): сброс `loopStartTime`, очистка дельт энкодера и ISR-флага кнопки на всех путях (EXIT и таймаут) — устраняет ложное срабатывание `checkForHang()` и «фантомный» вход в экран `inFilterWashInfo`.
+
+### Добавлено (диагностика)
+- **Причина последнего сброса** выводится в Serial при старте (`[RESET] ...`, включая `rtc_reset_reason` CPU0/CPU1) и пишется в журнал событий новым кодом `EVENT_RESET_REASON` (32) с расшифровкой класса (power-on/software/panic/task-wdt/int-wdt/brownout). [`src/timers.cpp`](src/timers.cpp), [`src/main.cpp`](src/main.cpp), [`src/event_logging.cpp`](src/event_logging.cpp).
+
+### Удалено
+- Мёртвые обёртки меню `enterMenu`/`exitMenu`/`handleMenu`/`displayMenu`/`updateMenuDisplay`/`handleMenuSelection`/`enterMenuMode`/`exitMenuMode`/`safeMenuOperation`/`buildMainMenu`/`buildSettingsMenu`/`buildInfoMenu` и неопределённая `restoreSystemStateAfterMenu()` ([`src/display.cpp`](src/display.cpp), [`include/display.h`](include/display.h), [`include/encoder.h`](include/encoder.h)).
+
+## [1.5.1] - 2026-12-09
+
+### Исправлено (Логирование событий)
+- **Устранён «мусор» в журнале: одинаковые записи каждые ~5 минут всю ночь.** Причина: сетевые события (подключение/недоступность MQTT) ошибочно писались как `EVENT_SETTINGS_CHANGE` с `param=0`, из-за чего отображались как «Settings changed; Settling» и повторялись на каждом цикле give-up MQTT (`MQTT_GIVEUP_INTERVAL_MS` = 5 мин). Теперь у сетевых событий отдельные коды, и логируются они по факту смены (edge-triggered).
+- **Дедупликация в `saveEventLog()`**: подавляются подряд идущие одинаковые события независимо от времени. Ранее сравнение ограничивалось одной минутой, а `lastPersisted` не обновлялся вовсе — поэтому дубликаты попадали в журнал. Повторы считаются, сводка `(previous event repeated N times)` пишется перед следующим отличающимся событием.
+- **Ложное описание настройки**: `EVENT_SETTINGS_CHANGE` с `param=0` больше не выводится как «Settling»; описание настройки печатается только при реальном коде настройки, для общих изменений используется `SETTING_GENERIC`.
+- **Мониторинг Wi-Fi RSSI** ([`monitorWiFiSignal()`](src/wifi_manager.cpp:464)): запись о слабом сигнале теперь edge-triggered (только переход good→weak), без повторов каждые 30 с.
+
+### Добавлено (Логирование событий)
+- **Группировка событий по категориям** для навигации персонала: `[AUTO]` — автоматика, `[NET]` — сеть, `[SYS]` — системные, `[ALRM]` — аварии. Тег группы выводится в начале описания события во всех каналах (SD-журнал, `/logs.txt`, MQTT-стрим, детали на LCD).
+- **Новые коды событий**: `EVENT_MQTT_DISCONNECTED` (29), `EVENT_MQTT_CONNECTED` (30, `param` = длительность простоя в минутах), `EVENT_WIFI_DISCONNECTED` (31).
+- **MQTT-события логируются один раз за эпизод**: «MQTT unavailable» при первом сбое/входе в give-up и «MQTT connected» при восстановлении (с длительностью простоя) — без периодических записей.
+- **Web UI**: в просмотре логов добавлен фильтр по группам и цветовая подсветка тегов.
+
+## [1.5.0] - 2026-12-08
+
+### Добавлено (Локальное OTA-обновление прошивки)
+- **Обновление прошивки через Web UI**: новая карточка «Обновление прошивки» в Settings — выбор `.bin` в браузере, индикатор прогресса, авторизация по мастер-токену или активной сессии настроек. Эндпоинт `POST /api/firmware_upload` (multipart, поле `file`) стримит образ чанками прямо в OTA-раздел, без промежуточного хранения в файловой системе.
+- **Обновление прошивки с SD-карты**: `POST /api/firmware_from_sd[?name=/firmware.bin]` — читает файл с SD и прошивает; удобно без браузера.
+- **Общий модуль `ota_update`** ([`include/ota_update.h`](include/ota_update.h:1), [`src/ota_update.cpp`](src/ota_update.cpp:1)): `prepareForOta()` (реле OFF, `STATE_IDLE`, сохранение чекпоинта), `otaBegin/otaWrite/otaFinish/otaAbort`, `otaFlashFromSd()`, отложенная перезагрузка `otaLoop()`. Логика подготовки переиспользована в `ArduinoOTA.onStart`.
+- **Проверка образа**: контроль magic-байта ESP32 (`0xE9`) на первом чанке, проверка размера, обработка ошибок `Update` с текстом причины в ответе API.
+- **Отображение версии**: в JSON `/status` добавлено поле `version`; в карточке OTA показывается текущая версия прошивки.
+- **Новые события журнала**: `EVENT_FIRMWARE_UPDATE_START/SUCCESS/FAIL` (26–28).
+- Безопасность: во время прошивки периодически кормится TWDT; перезагрузка выполняется отложенно из главного цикла, чтобы HTTP-ответ успел уйти клиенту.
+
+### Изменено
+- Локальное обновление (веб/SD) авторизуется мастер-токеном или сессией настроек; push-обновление `ArduinoOTA` по-прежнему защищено паролем.
+
 ## [1.4.1] - 2026-12-08
 
 ### Исправлено (SD-карта и логирование)

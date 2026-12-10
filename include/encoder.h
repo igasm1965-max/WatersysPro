@@ -70,9 +70,6 @@ bool isEncoderButtonPressed();
 /// Ждёт отпускания кнопки энкодера (блокирующая)
 void waitForButtonRelease();
 
-/// Восстановление состояния системы после меню
-void restoreSystemStateAfterMenu();
-
 // Тестирование энкодера удалено из релизной сборки
 
 #endif // ENCODER_H

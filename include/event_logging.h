@@ -18,6 +18,25 @@ enum LogSource : uint16_t {
     SRC_SYSTEM = 4
 };
 
+// ============ КАТЕГОРИИ (ГРУППЫ) СОБЫТИЙ ============
+/// Группы событий для маркировки журнала и удобной навигации персонала.
+/// Тег группы выводится в начале описания события, например: [NET] [I] Wi-Fi connected
+enum EventCategory : uint8_t {
+    CAT_AUTOMATION = 0,  ///< [AUTO] Автоматика (технологический процесс обработки воды)
+    CAT_NETWORK    = 1,  ///< [NET]  Сеть и связь (Wi-Fi, MQTT, NTP)
+    CAT_SYSTEM     = 2,  ///< [SYS]  Системные события (старт, настройки, сервис)
+    CAT_ALARM      = 3   ///< [ALRM] Аварии и ошибки
+};
+
+/// Возвращает группу события по его типу
+EventCategory getEventCategory(uint8_t eventType);
+
+/// Возвращает текстовый тег группы (например, "[AUTO]")
+const char* getEventCategoryTag(uint8_t eventType);
+
+/// Возвращает читаемое имя группы (например, "Automation")
+const char* getEventCategoryName(uint8_t eventType);
+
 // ============ ИНИЦИАЛИЗАЦИЯ ФАЙЛОВОЙ СИСТЕМЫ ============
 
 // removed SPIFFS-specific code
@@ -36,6 +55,10 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param);
 // an extra parameter, and manual‑operation/events may encode a LogSource
 // value there as well.
 void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t additionalInfo);
+
+/// Монотонная версия журнала — инкрементируется при каждом новом событии.
+/// Веб-сервер читает её для push-уведомления WebSocket-клиентов о новых логах.
+uint32_t getLogVersion();
 
 // removed SPIFFS-specific code
 

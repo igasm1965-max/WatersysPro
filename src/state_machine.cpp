@@ -639,12 +639,10 @@ void processAutomaticControl() {
                     }
 
                     changeState(STATE_FILTRATION);
-                    if (flags.firstFiltrationCycle) {
-                        filterOperationStartTime =
-                            systemContext
-                                .stateStartTime;  // stateStartTime already set by changeState
-                        flags.firstFiltrationCycle = 0;
-                    }
+                    // Период промывки отсчитывается по RTC от последней промывки
+                    // (getFilterPeriodElapsedSeconds) — вход в фильтрацию НЕ
+                    // перезапускает таймер.
+                    flags.firstFiltrationCycle = 0;
                     startPump2EmergencyMonitoring();
                 }
             }
@@ -711,7 +709,6 @@ void processAutomaticControl() {
                         if (tank2Level > tank2.minLevel) {
                             // Бак 2 не полный - наполняем его перед промывкой
                             changeState(STATE_FILTRATION);
-                            filterOperationStartTime = systemContext.stateStartTime;
                             flags.firstFiltrationCycle = 0;
                             startPump2EmergencyMonitoring();
                         } else {
@@ -803,8 +800,6 @@ void processAutomaticControl() {
                 // После промывки сразу запускаем фильтрацию (если возможно)
                 if (flags.tank2Empty && !flags.tank1Empty) {
                     changeState(STATE_FILTRATION);
-                    filterOperationStartTime =
-                        systemContext.stateStartTime;  // stateStartTime already set by changeState
                     flags.firstFiltrationCycle = 0;
                 } else {
                     changeState(STATE_IDLE);
@@ -836,20 +831,40 @@ void updateCountdownTimers() {
     if (currentBackwashRemaining > 0) currentBackwashRemaining--;
 }
 
-/// Обновляет время работы фильтра и проверяет необходимость промывки
+/// Обновляет время работы фильтра и проверяет необходимость промывки.
+/// Порог проверяется по RTC-времени от последней промывки (wall-clock).
 void updateFilterOperationTime() {
     extern SystemFlags flags;
-    extern unsigned long filterOperationStartTime;
     extern uint32_t filterCleaningInterval;
-    // FSM state accessed via `systemContext`
+    extern uint32_t lastBackwashTimestamp;
+    extern uint32_t getRtcNowCached();
+    extern uint32_t getFilterPeriodElapsedSeconds();
 
-    if (filterOperationStartTime != 0 && !flags.filterCleaningNeeded && !flags.backwashInProgress &&
+    // Диагностика: раз в 60 с печатаем состояние периода промывки, чтобы в логе
+    // было видно, как реально растёт elapsed и совпадает ли он с календарём.
+    static unsigned long lastPeriodLog = 0;
+    if (millis() - lastPeriodLog >= 60000UL) {
+        lastPeriodLog = millis();
+        uint32_t nowSec = getRtcNowCached();
+        Serial.printf("[FSM] Filter period: elapsed=%lu s, interval=%lu s, "
+                      "anchor=%lu, now=%lu\n",
+                      (unsigned long)getFilterPeriodElapsedSeconds(),
+                      (unsigned long)filterCleaningInterval,
+                      (unsigned long)lastBackwashTimestamp, (unsigned long)nowSec);
+    }
+
+    if (!flags.filterCleaningNeeded && !flags.backwashInProgress &&
         systemContext.currentState != STATE_BACKWASH) {
-        unsigned long cleaningPeriodMs = filterCleaningInterval * 1000UL;
-        if (millis() - filterOperationStartTime >= cleaningPeriodMs) {
+        if (isFilterPeriodExpired()) {
             // Порог достигнут - устанавливаем флаг необходимости промывки
             flags.filterCleaningNeeded = 1;
             flags.blinkState = 1;
+            Serial.printf("[FSM] Filter cleaning NEEDED: elapsed=%lu s >= interval=%lu s "
+                          "(anchor=%lu, now=%lu)\n",
+                          (unsigned long)getFilterPeriodElapsedSeconds(),
+                          (unsigned long)filterCleaningInterval,
+                          (unsigned long)lastBackwashTimestamp,
+                          (unsigned long)getRtcNowCached());
         }
     }
 }

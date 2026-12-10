@@ -2,7 +2,7 @@
 
 WaterSysPro - это full-stack проект автоматизации водоочистки на базе прошивки ESP32, backend-сервиса Node.js и мобильного приложения React Native.
 
-![Версия](https://img.shields.io/badge/version-1.4.1-blue)
+![Версия](https://img.shields.io/badge/version-1.5.0-blue)
 ![Статус](https://img.shields.io/badge/status-active-brightgreen)
 ![Лицензия](https://img.shields.io/badge/license-MIT-green)
 
@@ -21,7 +21,7 @@ WaterSysPro включает три уровня:
 - Восстановление незавершённого цикла после пропажи питания (NVS-чекпоинт)
 - Принудительный рестарт автоматики с начала цикла (LCD / Web / MQTT)
 - Политика «точка доступа всегда включена» для сервисного доступа
-- Синхронизация времени по NTP (3 сервера) и OTA-обновление прошивки
+- Синхронизация времени по NTP (3 сервера) и OTA-обновление прошивки (ArduinoOTA, а также локально — через Web UI или с SD-карты)
 
 ### 2. Backend (Node.js)
 - REST API для интеграции и сервисных сценариев
@@ -56,6 +56,7 @@ WaterSysPro включает три уровня:
 - mosquitto/ - конфигурация и данные локального брокера для контейнерного запуска
 - platformio.ini - параметры сборки и загрузки в PlatformIO
 - docker-compose.yml - подъем backend и инфраструктуры
+- scripts/ - вспомогательные скрипты (в т.ч. scripts/make_release.py — сборка релизного бинарника прошивки, scripts/build_docs_offline.py — офлайн-сборка документации)
 
 ## Требования
 
@@ -81,6 +82,16 @@ WaterSysPro включает три уровня:
 ```bash
 platformio run
 ```
+
+Релизный бинарник (окружение `esp32dev-prod`, версия в имени файла, контрольная
+сумма SHA256 и, при необходимости, единый образ для чистой платы) собирается
+скриптом:
+
+```bash
+python scripts/make_release.py --merged
+```
+
+Артефакты складываются в каталог `dist/`. Подробности — в [VERSIONING.md](VERSIONING.md).
 
 ### 2. Загрузка прошивки в ESP32
 
@@ -188,16 +199,35 @@ Backend предоставляет API-точки для внешних клие
 Полный указатель — [DOCUMENTATION_INDEX.md](DOCUMENTATION_INDEX.md). Ключевые документы:
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - архитектура системы
-- [CHANGELOG.md](CHANGELOG.md) - история версий (v1.4.1, v1.4.0, v1.3.8, v1.3.7, v1.3.5, v1.3.0, v1.2.2, v1.2.1, v1.2.0, v1.1.0, v1.0.0)
+- [CHANGELOG.md](CHANGELOG.md) - история версий (v1.5.0, v1.4.1, v1.4.0, v1.3.8, v1.3.7, v1.3.5, v1.3.0, v1.2.2, v1.2.1, v1.2.0, v1.1.0, v1.0.0)
 - [plans/DEPLOY_INSTRUCTIONS.md](plans/DEPLOY_INSTRUCTIONS.md) - деплой на VPS и сборка APK
 - [docs/SD_INTEGRATION.md](docs/SD_INTEGRATION.md) - детали SD-интеграции
 - [NTP_SYNC_IMPLEMENTATION.md](NTP_SYNC_IMPLEMENTATION.md) - синхронизация времени через NTP
 - [VERSIONING.md](VERSIONING.md) - управление версиями
 
+## Просмотр документации
+
+Есть два способа просмотреть документацию.
+
+Онлайн (через backend): запустите backend и откройте http://localhost:3000/docs/ —
+viewer подгружает документы из API `/docs/content`.
+
+Офлайн (один файл, без backend): соберите автономный HTML-файл:
+
+```bash
+python scripts/build_docs_offline.py
+```
+
+Результат — `docs/WatersysPro_Docs.html`. Откройте его двойным кликом: весь
+markdown встроен прямо в файл, локальные схемы — как data URI, поэтому просмотр
+работает без сервера и без интернета. Список документов берётся из
+`docs/app/docs.manifest.json` (тот же манифест, что и у онлайн-viewer).
+
 ## Текущее состояние
 
-- **Текущая версия: 1.4.1**
+- **Текущая версия: 1.5.0**
 - Проект финализирован: прошивка, backend и мобильное приложение работают.
+- v1.5.0: локальное OTA-обновление прошивки (Web UI и SD-карта), общий модуль ota_update, отображение версии.
 - v1.4.0: восстановление незавершённого цикла после пропажи питания (NVS-чекпоинт).
 - v1.4.1: исправления SD/логирования (батчевая запись, ротация архивов, индикатор SD) и рестарт цикла.
 - Production hardening выполнен (v1.2.2): TLS-валидация, CORS, аутентификация Mosquitto.

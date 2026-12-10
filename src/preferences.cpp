@@ -167,42 +167,58 @@ void loadAllSettings() {
 
 // ============ СОХРАНЕНИЕ НАСТРОЕК ============
 
-/// Восстанавливает таймер промывки фильтра после инициализации RTC
+/// Восстанавливает отсчёт периода промывки после инициализации RTC.
+///
+/// Основной расчёт периода выполняется от RTC-времени последней промывки
+/// (lastBackwashTimestamp) — см. getFilterPeriodElapsedSeconds(). Здесь лишь
+/// инициализируем fallback-якорь (uptime) и, при первом запуске без сохранённой
+/// отметки, стартуем отсчёт с текущего момента.
 void restoreBackwashTimer() {
   extern RTC_DS3231 rtc;
   extern SystemFlags flags;
   extern uint32_t lastBackwashTimestamp;
   extern unsigned long filterOperationStartTime;
-  
-  if (lastBackwashTimestamp > 0 && flags.rtcInitialized) {
-    // Вычисляем сколько секунд прошло с последней промывки
-    DateTime now = rtc.now();
-    uint32_t currentTimestamp = now.unixtime();
-    
-    if (currentTimestamp > lastBackwashTimestamp) {
-      uint32_t elapsedSeconds = currentTimestamp - lastBackwashTimestamp;
-      // Преобразуем в millis() эквивалент: filterOperationStartTime = millis() - elapsed
-      // Это создаст иллюзию, что система работала непрерывно
-      unsigned long elapsedMs = elapsedSeconds * 1000UL;
-      unsigned long currentMillis = millis();
-      
-      if (elapsedMs < currentMillis) {
-        filterOperationStartTime = currentMillis - elapsedMs;
-      } else {
-        // Прошло больше времени чем millis() может отразить, ставим 1
-        filterOperationStartTime = 1;
-      }
-      
-      unsigned long days = elapsedSeconds / 86400UL;
-      unsigned long hours = (elapsedSeconds % 86400UL) / 3600UL;
 
-    } else {
-      Serial.println("[INFO] Filter timer: RTC time < saved timestamp, resetting");
-      filterOperationStartTime = millis();
-    }
-  } else {
-    Serial.println("[INFO] Filter timer: no saved timestamp, starting fresh");
+  // Fallback-якорь (используется только если RTC недоступен).
+  filterOperationStartTime = millis();
+
+  if (!flags.rtcInitialized) {
+    Serial.println("[INFO] Filter period: RTC not initialized — using uptime fallback");
+    return;
   }
+
+  if (lastBackwashTimestamp == 0) {
+    // Первый запуск: сохранённой отметки о промывке нет — начинаем отсчёт
+    // периода с текущего момента.
+    extern Preferences preferences;
+    lastBackwashTimestamp = rtc.now().unixtime();
+    preferences.putULong("last_backwash", lastBackwashTimestamp);
+    Serial.printf("[INFO] Filter period: no saved timestamp, starting from now (%lu)\n",
+                  (unsigned long)lastBackwashTimestamp);
+    return;
+  }
+
+  uint32_t nowSec = rtc.now().unixtime();
+
+  // Защита от «отметки из будущего». Если RTC был сброшен (например, при потере
+  // питания RTC время выставляется по времени сборки прошивки), сохранённая
+  // отметка может оказаться позже текущего RTC — тогда она относится к другой
+  // системе отсчёта. Переустанавливаем её на текущее RTC-время, чтобы период
+  // отсчитывался от момента старта. Последующая NTP-коррекция сдвинет и RTC,
+  // и отметку на одну дельту (см. ntpSyncLoop), сохранив отсчёт.
+  if (nowSec < lastBackwashTimestamp) {
+    extern Preferences preferences;
+    Serial.printf("[INFO] Filter period: stored timestamp is in the future "
+                  "(stored=%lu, now=%lu) — re-anchoring to now\n",
+                  (unsigned long)lastBackwashTimestamp, (unsigned long)nowSec);
+    lastBackwashTimestamp = nowSec;
+    preferences.putULong("last_backwash", lastBackwashTimestamp);
+    return;
+  }
+
+  uint32_t elapsed = nowSec - lastBackwashTimestamp;
+  Serial.printf("[INFO] Filter period restored: elapsed=%lu s (%.2f days)\n",
+                (unsigned long)elapsed, elapsed / 86400.0);
 }
 
 /// Сохраняет timestamp последней промывки фильтра
@@ -212,14 +228,105 @@ void saveBackwashTimestamp() {
   extern SystemFlags flags;
   extern uint32_t lastBackwashTimestamp;
   extern unsigned long filterOperationStartTime;
-  
+
   if (flags.rtcInitialized) {
-    DateTime now = rtc.now();
-    lastBackwashTimestamp = now.unixtime();
+    // Берём время из кэша главного цикла: функция вызывается и из сетевых задач
+    // (ручная промывка через web/MQTT), а прямой rtc.now() из другой задачи
+    // конфликтует по I2C с главным циклом (LCD) и даёт «мусорное» время.
+    extern uint32_t getRtcNowCached();
+    uint32_t nowSec = getRtcNowCached();
+    if (nowSec == 0) {
+      // Кэш ещё не готов (очень ранний старт) — читаем RTC напрямую.
+      nowSec = rtc.now().unixtime();
+    }
+    lastBackwashTimestamp = nowSec;
     preferences.putULong("last_backwash", lastBackwashTimestamp);
-    filterOperationStartTime = millis();  // Сброс таймера
+    filterOperationStartTime = millis();  // Сброс fallback-якоря
     Serial.printf("[INFO] Backwash timestamp saved: %lu\n", lastBackwashTimestamp);
   }
+}
+
+/// Отмечает фильтр промытым «сейчас» (ручная промывка): перезапускает отсчёт
+/// периода промывки так же, как это делает автоматическая промывка.
+void markFilterWashedNow() {
+  extern SystemFlags flags;
+  extern unsigned long filterOperationStartTime;
+
+  // Fallback-якорь (uptime) сбрасываем в любом случае.
+  filterOperationStartTime = millis();
+
+  // Если RTC доступен — фиксируем текущее время как время последней промывки.
+  saveBackwashTimestamp();
+
+  flags.filterCleaningNeeded = 0;
+  flags.blinkState = 0;
+
+  Serial.println("[INFO] Filter wash period reset (manual backwash)");
+}
+
+// ============ ПЕРИОД ПРОМЫВКИ ФИЛЬТРА (wall-clock по RTC) ============
+
+/// Количество секунд, прошедших с последней промывки фильтра.
+/// Основной источник — RTC (wall-clock). Fallback — uptime (millis).
+uint32_t getFilterPeriodElapsedSeconds() {
+  extern uint32_t lastBackwashTimestamp;
+  extern unsigned long filterOperationStartTime;
+  extern SystemFlags flags;
+
+  if (flags.rtcInitialized && lastBackwashTimestamp > 0) {
+    // Берём время из кэша главного цикла, а НЕ читаем RTC напрямую: функция
+    // вызывается и из сетевых задач (web/MQTT), а параллельный доступ к I2C
+    // (общая шина с LCD) даёт «мусорное» время и ложные срабатывания.
+    extern uint32_t getRtcNowCached();
+    uint32_t nowSec = getRtcNowCached();
+    if (nowSec == 0) return 0;  // кэш ещё не готов — период считаем не начатым
+    return (nowSec >= lastBackwashTimestamp) ? (nowSec - lastBackwashTimestamp) : 0;
+  }
+
+  // Fallback: RTC недоступен — считаем от старта (uptime).
+  if (filterOperationStartTime == 0) return 0;
+  return (uint32_t)((millis() - filterOperationStartTime) / 1000UL);
+}
+
+/// Оставшееся время до следующей промывки фильтра, секунды.
+uint32_t getFilterPeriodRemainingSeconds() {
+  extern uint32_t filterCleaningInterval;
+  if (filterCleaningInterval == 0) return 0;
+  uint32_t elapsed = getFilterPeriodElapsedSeconds();
+  return (elapsed < filterCleaningInterval) ? (filterCleaningInterval - elapsed) : 0;
+}
+
+/// true, если период промывки истёк (фильтр пора промыть).
+bool isFilterPeriodExpired() {
+  extern uint32_t filterCleaningInterval;
+  if (filterCleaningInterval == 0) return false;
+  return getFilterPeriodElapsedSeconds() >= filterCleaningInterval;
+}
+
+/// Сдвигает опорную отметку периода промывки на заданную дельту (в секундах).
+///
+/// Вызывать при ЛЮБОМ изменении времени RTC: NTP-синхронизация, смена часового
+/// пояса, ручная установка даты/времени. Отметка должна двигаться вместе с RTC
+/// на ту же величину — иначе elapsed = (RTC_сейчас − отметка) «прыгает», и период
+/// промывки истекает преждевременно (или, наоборот, растягивается).
+void adjustBackwashTimestamp(int64_t deltaSeconds) {
+  extern uint32_t lastBackwashTimestamp;
+  extern Preferences preferences;
+
+  if (deltaSeconds == 0 || lastBackwashTimestamp == 0) return;
+
+  int64_t adjusted = (int64_t)lastBackwashTimestamp + deltaSeconds;
+  lastBackwashTimestamp = (adjusted > 0) ? (uint32_t)adjusted : 0;
+  preferences.putULong("last_backwash", lastBackwashTimestamp);
+  Serial.printf("[INFO] Filter period: backwash timestamp shifted by %+lld s -> %lu\n",
+                (long long)deltaSeconds, (unsigned long)lastBackwashTimestamp);
+}
+
+/// Сдвигает отметку последней промывки при смене часового пояса,
+/// чтобы отсчёт периода промывки не «прыгал». Тонкая обёртка над
+/// adjustBackwashTimestamp() для обратной совместимости (дельта в часах).
+void adjustBackwashTimestampForTimezone(int8_t deltaHours) {
+  adjustBackwashTimestamp((int64_t)deltaHours * 3600);
 }
 
 /// Сохраняет таймеры
@@ -323,7 +430,6 @@ RuntimeRestoreResult loadRuntimeState() {
   extern uint32_t currentAerationRemaining;
   extern uint32_t currentSetlingRemaining;
   extern uint32_t currentBackwashRemaining;
-  extern unsigned long filterOperationStartTime;
 
   if (preferences.getUChar(PREF_KEY_RT_VALID, 0) == 0) {
     return RT_RESTORE_NONE;
@@ -400,7 +506,8 @@ RuntimeRestoreResult loadRuntimeState() {
   systemContext.currentState = savedState;
   systemContext.previousState = (SystemState)prevRaw;
   systemContext.stateStartTime = millis();
-  filterOperationStartTime = millis();
+  // filterOperationStartTime здесь НЕ сбрасываем: отсчёт периода промывки
+  // ведётся по RTC от lastBackwashTimestamp и не должен зависеть от рестарта.
 
   // Диагностика повторных восстановлений
   uint32_t cnt = preferences.getULong(PREF_KEY_RT_RESTORES, 0);

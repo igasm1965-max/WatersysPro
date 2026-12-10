@@ -107,6 +107,9 @@ void handleWatchdogReset();
 /// Получить причину последнего сброса
 const char* getResetReason();
 
+/// Получить низкоуровневый код причины последнего сброса (esp_reset_reason)
+uint8_t getResetReasonCode();
+
 /// Обновление статистики WDT
 void updateWDTStats();
 
@@ -114,5 +117,16 @@ void updateWDTStats();
 /// @param oldOffset Старое смещение часового пояса в часах
 /// @param newOffset Новое смещение часового пояса в часах
 void recalculateRTCForTimezone(int8_t oldOffset, int8_t newOffset);
+
+/// Обновляет кэш текущего RTC-времени (unix, сек). Вызывать ТОЛЬКО из главного
+/// цикла (раз в секунду). Сетевые задачи (web/MQTT) должны читать
+/// getRtcNowCached() вместо прямого rtc.now(): шина I2C общая с LCD и не
+/// защищена мьютексом, поэтому параллельное чтение RTC из разных задач даёт
+/// «мусорное» время и ложные срабатывания (например, периода промывки).
+/// Дополнительно детектирует и логирует скачки времени.
+void refreshRtcTimeCache();
+
+/// Текущее RTC-время (unix, сек) из кэша главного цикла. 0 — кэш ещё не готов.
+uint32_t getRtcNowCached();
 
 #endif // TIMERS_H

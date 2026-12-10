@@ -31,6 +31,7 @@
 #include "timers.h"
 #include "utils.h"
 #include "web_server.h"
+#include "ota_update.h"
 #ifdef ENABLE_WIFI
 #include "vqtt.h"
 #if ENABLE_OTA
@@ -290,6 +291,10 @@ void setup() {
     Serial.printf("Build: %s %s\n", __DATE__, __TIME__);
     Serial.println("Initializing...\n");
 
+    // Диагностика перезагрузок: печатаем причину последнего сброса сразу после старта,
+    // чтобы её было видно в Serial-мониторе без доступа к веб-интерфейсу.
+    printResetReason();
+
     // Очистка флагов
     memset(&flags, 0, sizeof(flags));
 
@@ -367,15 +372,9 @@ void setup() {
       ArduinoOTA.setHostname("watersys");
       ArduinoOTA.setPassword("watersys_ota");  // Пароль для OTA (изменить в продакшене)
       ArduinoOTA.onStart([]() {
-        turnOffAllRelays();  // Безопасность: выключаем все реле при начале обновления
-        // После OTA устройство перезагрузится. Фиксируем IDLE, чтобы не
-        // возобновлять прерванную фазу; вода при этом остаётся помеченной
-        // как необработанная и пройдёт обработку заново.
-        systemContext.currentState = STATE_IDLE;
-        systemContext.previousState = STATE_IDLE;
-        flags.waterTreatmentInProgress = 0;
-        flags.backwashInProgress = 0;
-        saveRuntimeState(true);
+        // Общая подготовка (реле OFF, IDLE, чекпоинт) — та же, что для
+        // локального обновления через веб-интерфейс и с SD-карты.
+        prepareForOta("ota");
         Serial.println("[OTA] Update started — relays OFF");
       });
       ArduinoOTA.onEnd([]() {
@@ -470,6 +469,10 @@ void setup() {
     // Логируем старт системы
     saveEventLog(LOG_INFO, EVENT_SYSTEM_START, 0);
 
+    // Диагностика перезагрузок: фиксируем причину последнего сброса в журнале событий,
+    // чтобы её можно было увидеть через Web UI / SD-лог / MQTT без Serial-монитора.
+    saveEventLog(LOG_INFO, EVENT_RESET_REASON, (uint16_t)getResetReasonCode());
+
     lcd.clear();
     lcd.setCursor(0, 0);
     lcd.print("System ready!");
@@ -501,10 +504,9 @@ void setup() {
 void loop() { loopESP32(); }
 
 void loopESP32() {
-    // Сброс watchdog
-    if (flags.watchdogEnabled) {
-        WDT_RESET();
-    }
+    // Сброс watchdog — кормим всегда: при выключенном тумблере TWDT остаётся
+    // инициализированным (trigger_panic=false) и лишь логирует таймаут.
+    WDT_RESET();
 
     // OTA: проверяем запросы на обновление прошивки по WiFi
     #if defined(ENABLE_WIFI) && ENABLE_OTA
@@ -537,9 +539,12 @@ void loopESP32() {
     // Обновление аварийного мониторинга
     updateEmergencyMonitoring();
 
-    // Обновление таймеров (каждую секунду)
+    // Обновление таймеров (каждую секунду) и кэша текущего RTC-времени.
+    // Кэш обновляется ТОЛЬКО здесь (главный цикл); сетевые задачи читают его
+    // через getRtcNowCached() и не трогают I2C напрямую (см. refreshRtcTimeCache).
     if (isTimeElapsed(countdownTimerLast, 1000)) {
         updateCountdownTimers();
+        refreshRtcTimeCache();
     }
 
     // Проверка расписания и ночного режима

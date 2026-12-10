@@ -214,6 +214,36 @@
       margin: 18px 0;
     }
 
+    .viewer table {
+      border-collapse: collapse;
+      margin: 12px 0 16px 0;
+      width: 100%;
+      font-size: 14px;
+    }
+
+    .viewer th, .viewer td {
+      border: 1px solid var(--line);
+      padding: 7px 10px;
+      text-align: left;
+      vertical-align: top;
+    }
+
+    .viewer th {
+      background: #f1f7ff;
+      font-weight: 700;
+    }
+
+    .viewer tr:nth-child(even) td { background: #fafcff; }
+
+    .viewer img {
+      max-width: 100%;
+      height: auto;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      margin: 8px 0;
+      background: #fff;
+    }
+
     .toc-list {
       list-style: none;
       margin: 0;
@@ -311,26 +341,15 @@
   </div>
 
   <script>
-    const DOCS = [
-      { id: 'doc-index', title: 'Указатель документации', group: 'Core', path: 'DOCUMENTATION_INDEX.md' },
-      { id: 'readme', title: 'README', group: 'Core', path: 'README.md' },
-      { id: 'changelog', title: 'История изменений', group: 'Core', path: 'CHANGELOG.md' },
-      { id: 'arch', title: 'Архитектура', group: 'Core', path: 'docs/ARCHITECTURE.md' },
-      { id: 'versioning', title: 'Управление версиями', group: 'Core', path: 'VERSIONING.md' },
-      { id: 'ntp', title: 'NTP Sync', group: 'Core', path: 'NTP_SYNC_IMPLEMENTATION.md' },
-      { id: 'project-status', title: 'Статус проекта', group: 'Core', path: 'PROJECT_STATUS.md' },
-      { id: 'sd', title: 'SD Integration', group: 'Docs', path: 'docs/SD_INTEGRATION.md' },
-      { id: 'notifications', title: 'Настройка уведомлений', group: 'Docs', path: 'docs/NOTIFICATIONS_SETUP_RU.md' },
-      { id: 'power-loss', title: 'Восстановление после сбоя питания', group: 'Docs', path: 'docs/POWER_LOSS_RECOVERY_RU.md' },
-      { id: 'cloud', title: 'Подключение к облаку', group: 'Docs', path: 'docs/CLOUD_CONNECT_GUIDE_RU.md' },
-      { id: 'release-checklist', title: 'Чек-лист релиза', group: 'Docs', path: 'docs/PRODUCTION_RELEASE_CHECKLIST.md' },
-      { id: 'deploy', title: 'Деплой на VPS', group: 'Plans', path: 'plans/DEPLOY_INSTRUCTIONS.md' },
-      { id: 'wifi', title: 'Решение проблем WiFi', group: 'Plans', path: 'plans/wifi_troubleshooting_guide.md' },
-      { id: 'mobile-readme', title: 'Mobile README', group: 'Mobile', path: 'mobile/README.md' },
-      { id: 'mobile-build', title: 'Mobile Build APK', group: 'Mobile', path: 'mobile/BUILD.md' },
-      { id: 'mobile-device', title: 'Mobile Device Control', group: 'Mobile', path: 'mobile/DEVICE_CONTROL_GUIDE.md' },
-      { id: 'mobile-fcm', title: 'Mobile Push (FCM)', group: 'Mobile', path: 'mobile/FCM_SETUP_RU.md' },
-    ];
+    // Список документов: в онлайн-режиме загружается из manifest.json (docs/app/docs.manifest.json),
+    // в офлайн-режиме (EMBEDDED_MODE) инжектируется генератором scripts/build_docs_offline.py.
+    let DOCS = [];
+    let EMBEDDED_MODE = false;
+    let EMBEDDED_CONTENT = {};
+    let EMBEDDED_ASSETS = {};
+    let pathToId = {};
+    // __OFFLINE_DATA_START__
+    // __OFFLINE_DATA_END__
 
     const docsListEl = document.getElementById('docsList');
     const searchEl = document.getElementById('search');
@@ -342,6 +361,7 @@
     const nextBtn = document.getElementById('nextBtn');
 
     let currentDocId = null;
+    let currentDocPath = '';
     let currentHeadings = [];
 
     function esc(s) {
@@ -364,9 +384,17 @@
     function inline(md) {
       let s = esc(md);
       s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+      s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, function (m, alt, src) {
+        return '<img src="' + resolveImageSrc(src) + '" alt="' + alt + '">';
+      });
       s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
       s = s.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-      s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+      s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function (m, text, href) {
+        const resolved = resolveDocHref(href);
+        const isExternal = /^[a-z]+:\/\//i.test(resolved) || resolved.startsWith('mailto:') || resolved.startsWith('data:');
+        const target = isExternal ? ' target="_blank" rel="noopener noreferrer"' : '';
+        return '<a href="' + resolved + '"' + target + '>' + text + '</a>';
+      });
       return s;
     }
 
@@ -395,7 +423,19 @@
         }
       }
 
-      for (let i = 0; i < lines.length; i++) {
+      function isTableSeparator(line) {
+        return /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/.test(line);
+      }
+
+      function splitRow(line) {
+        let s = line.trim();
+        if (s.startsWith('|')) s = s.slice(1);
+        if (s.endsWith('|')) s = s.slice(0, -1);
+        return s.split('|').map(function (c) { return c.trim(); });
+      }
+
+      let i = 0;
+      while (i < lines.length) {
         const raw = lines[i];
         const line = raw.trimEnd();
         const trimmed = line.trim();
@@ -411,17 +451,20 @@
             out.push('<pre><code>' + esc(codeLines.join('\n')) + '</code></pre>');
             codeLines = [];
           }
+          i++;
           continue;
         }
 
         if (inCode) {
           codeLines.push(raw);
+          i++;
           continue;
         }
 
         if (!trimmed) {
           closeParagraph();
           closeList();
+          i++;
           continue;
         }
 
@@ -437,6 +480,7 @@
           const id = count > 1 ? base + '-' + count : base;
           headings.push({ level, text, id });
           out.push('<h' + level + ' id="' + id + '">' + inline(text) + '</h' + level + '>');
+          i++;
           continue;
         }
 
@@ -444,6 +488,36 @@
           closeParagraph();
           closeList();
           out.push('<hr>');
+          i++;
+          continue;
+        }
+
+        // Таблицы: строка с '|' + следующая строка-разделитель
+        if (trimmed.indexOf('|') >= 0 && i + 1 < lines.length && isTableSeparator(lines[i + 1].trim())) {
+          closeParagraph();
+          closeList();
+          const header = splitRow(trimmed);
+          const rows = [];
+          let j = i + 2;
+          while (j < lines.length) {
+            const rowLine = lines[j].trim();
+            if (rowLine.indexOf('|') < 0 || isTableSeparator(rowLine)) break;
+            rows.push(splitRow(rowLine));
+            j++;
+          }
+          let tbl = '<table><thead><tr>';
+          header.forEach(function (c) { tbl += '<th>' + inline(c) + '</th>'; });
+          tbl += '</tr></thead><tbody>';
+          rows.forEach(function (r) {
+            tbl += '<tr>';
+            for (let c = 0; c < header.length; c++) {
+              tbl += '<td>' + inline(r[c] != null ? r[c] : '') + '</td>';
+            }
+            tbl += '</tr>';
+          });
+          tbl += '</tbody></table>';
+          out.push(tbl);
+          i = j;
           continue;
         }
 
@@ -456,6 +530,7 @@
             out.push('<ul>');
           }
           out.push('<li>' + inline(ul[1]) + '</li>');
+          i++;
           continue;
         }
 
@@ -468,6 +543,7 @@
             out.push('<ol>');
           }
           out.push('<li>' + inline(ol[1]) + '</li>');
+          i++;
           continue;
         }
 
@@ -476,17 +552,64 @@
           closeParagraph();
           closeList();
           out.push('<blockquote>' + inline(bq[1]) + '</blockquote>');
+          i++;
           continue;
         }
 
         closeList();
         paragraph.push(trimmed);
+        i++;
       }
 
       closeParagraph();
       closeList();
 
       return { html: out.join('\n'), headings };
+    }
+
+    function normalizePath(p) {
+      const parts = String(p).replace(/\\/g, '/').split('/');
+      const stack = [];
+      for (const part of parts) {
+        if (part === '' || part === '.') continue;
+        if (part === '..') { stack.pop(); continue; }
+        stack.push(part);
+      }
+      return stack.join('/');
+    }
+
+    function dirOf(p) {
+      return p.replace(/[^/]*$/, '');
+    }
+
+    function buildPathIndex() {
+      pathToId = {};
+      DOCS.forEach(function (d) { pathToId[normalizePath(d.path)] = d.id; });
+    }
+
+    // Преобразует src картинки: локальные ассеты в офлайне заменяются на data URI.
+    function resolveImageSrc(src) {
+      const s = String(src).trim();
+      if (/^[a-z]+:\/\//i.test(s) || s.startsWith('data:')) return s;
+      const rel = normalizePath(dirOf(currentDocPath) + s);
+      if (EMBEDDED_MODE && EMBEDDED_ASSETS[rel]) return EMBEDDED_ASSETS[rel];
+      return s;
+    }
+
+    // Преобразует href ссылки: ссылки на другие документы становятся внутренней
+    // hash-навигацией #doc=<id>; ссылки на локальные картинки в офлайне — data URI.
+    function resolveDocHref(href) {
+      let h = String(href).trim();
+      let anchor = '';
+      const hashIdx = h.indexOf('#');
+      if (hashIdx >= 0) { anchor = h.slice(hashIdx); h = h.slice(0, hashIdx); }
+      h = h.replace(/:\d+$/, '');
+      if (!h) return href;
+      if (/^[a-z]+:\/\//i.test(h) || h.startsWith('mailto:') || h.startsWith('data:')) return href;
+      const rel = normalizePath(dirOf(currentDocPath) + h);
+      if (pathToId[rel]) return '#doc=' + encodeURIComponent(pathToId[rel]) + anchor;
+      if (EMBEDDED_MODE && EMBEDDED_ASSETS[rel]) return EMBEDDED_ASSETS[rel];
+      return href;
     }
 
     function groupedDocs(filtered) {
@@ -575,21 +698,29 @@
       if (!doc) return;
 
       currentDocId = id;
+      currentDocPath = normalizePath(doc.path);
       renderDocsList(searchEl.value || '');
       statusEl.textContent = 'Загрузка: ' + doc.title;
 
       try {
-        const docUrl = getContentUrl(doc);
-        const res = await fetch(docUrl);
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const text = await res.text();
+        let text;
+        if (EMBEDDED_MODE && EMBEDDED_CONTENT[doc.id] != null) {
+          text = EMBEDDED_CONTENT[doc.id];
+        } else {
+          const res = await fetch(getContentUrl(doc));
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          text = await res.text();
+        }
         const rendered = renderMarkdown(text);
         viewerEl.innerHTML = rendered.html;
         renderToc(rendered.headings);
         statusEl.textContent = 'Открыт: ' + doc.title;
         if (setHash) syncHash(id);
       } catch (err) {
-        viewerEl.innerHTML = '<h2>Ошибка загрузки</h2><p>Не удалось открыть документ: ' + esc(doc.path) + '</p><p><code>' + esc(String(err.message || err)) + '</code></p><p>Откройте viewer через backend: <code>http://localhost:3000/docs/</code>.</p>';
+        const hint = EMBEDDED_MODE
+          ? 'Офлайн-файл повреждён — пересоберите его: scripts/build_docs_offline.py'
+          : 'Откройте viewer через backend: <code>http://localhost:3000/docs/</code>.';
+        viewerEl.innerHTML = '<h2>Ошибка загрузки</h2><p>Не удалось открыть документ: ' + esc(doc.path) + '</p><p><code>' + esc(String(err.message || err)) + '</code></p><p>' + hint + '</p>';
         renderToc([]);
         statusEl.textContent = 'Ошибка: ' + doc.title;
       }
@@ -618,11 +749,23 @@
       }
     });
 
-    function init() {
+    async function init() {
+      if (!EMBEDDED_MODE) {
+        try {
+          const res = await fetch('docs.manifest.json');
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          DOCS = await res.json();
+        } catch (err) {
+          viewerEl.innerHTML = '<h2>Ошибка загрузки</h2><p>Не удалось загрузить список документов (docs.manifest.json).</p><p><code>' + esc(String(err.message || err)) + '</code></p><p>Откройте viewer через backend: <code>http://localhost:3000/docs/</code>.</p>';
+          statusEl.textContent = 'Ошибка';
+          return;
+        }
+      }
+      buildPathIndex();
       const idFromHash = getDocFromHash();
-      const initial = getDocById(idFromHash) ? idFromHash : DOCS[0].id;
+      const initial = getDocById(idFromHash) ? idFromHash : (DOCS[0] && DOCS[0].id);
       renderDocsList('');
-      loadDoc(initial, !idFromHash);
+      if (initial) loadDoc(initial, !idFromHash);
     }
 
     init();

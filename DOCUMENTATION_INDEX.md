@@ -7,12 +7,12 @@
 ## 🏠 Корневые документы
 
 - **[README.md](README.md)** — единый канонический обзор проекта (русский): возможности, быстрый старт, структура, настройка
-- **[CHANGELOG.md](CHANGELOG.md)** — история изменений (v1.4.1 → v1.0.0)
+- **[CHANGELOG.md](CHANGELOG.md)** — история изменений (v1.5.0 → v1.0.0)
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — архитектура системы и статус компонентов
 - **[VERSIONING.md](VERSIONING.md)** — управление версиями и соглашение о коммитах
 - **[NTP_SYNC_IMPLEMENTATION.md](NTP_SYNC_IMPLEMENTATION.md)** — синхронизация времени через NTP
 - **[LICENSE](LICENSE)** — лицензия MIT
-- **[VERSION](VERSION)** — текущая версия (1.4.1)
+- **[VERSION](VERSION)** — текущая версия (1.5.0)
 
 ---
 
@@ -32,10 +32,13 @@
 - **[docs/POWER_LOSS_RECOVERY_RU.md](docs/POWER_LOSS_RECOVERY_RU.md)** — восстановление режима после пропажи питания (v1.4.1)
 - **[docs/CLOUD_CONNECT_GUIDE_RU.md](docs/CLOUD_CONNECT_GUIDE_RU.md)** — подключение приложения к облачному серверу
 - **[docs/SD_INTEGRATION.md](docs/SD_INTEGRATION.md)** — интеграция SD-карты
+- **[docs/FLASHING_RU.md](docs/FLASHING_RU.md)** — прошивка устройства (firmware + LittleFS): последовательность
 - **[docs/NOTIFICATIONS_SETUP_RU.md](docs/NOTIFICATIONS_SETUP_RU.md)** — настройка уведомлений (Telegram / MAX / SMS)
 - **[docs/PRODUCTION_RELEASE_CHECKLIST.md](docs/PRODUCTION_RELEASE_CHECKLIST.md)** — pre-release чек-лист
 - **docs/schematics/** — электрические схемы и распиновка
 - **docs/app/index.html** — документация как отдельное mini-app
+- **docs/app/docs.manifest.json** — манифест списка документов для viewer
+- **docs/WatersysPro_Docs.html** — автономный офлайн-файл документации (сборка: `python scripts/build_docs_offline.py`)
 
 > Отчёты процесса разработки перенесены в `docs/archive/`.
 
@@ -62,6 +65,8 @@
 
 ## 🛠 Скрипты
 
+- **scripts/make_release.py** — сборка релизного бинарника прошивки (версия в имени, SHA256, merged full-flash образ)
+- **scripts/build_docs_offline.py** — сборка единого автономного HTML-файла с документацией (офлайн, без backend)
 - **scripts/backup_db.sh** — бэкап базы данных (gzip + S3)
 - **scripts/analyze_libs.py** — анализ библиотек
 - **scripts/find_unused_symbols.py** — поиск неиспользуемых символов
@@ -86,6 +91,8 @@
 ## 🎯 Быстрые переходы
 
 - **Собрать APK** → [mobile/BUILD.md](mobile/BUILD.md)
+- **Собрать релиз прошивки** → [VERSIONING.md](VERSIONING.md)
+- **Прошить устройство (app + LittleFS)** → [docs/FLASHING_RU.md](docs/FLASHING_RU.md)
 - **Что изменилось** → [CHANGELOG.md](CHANGELOG.md)
 - **Развернуть на VPS** → [plans/DEPLOY_INSTRUCTIONS.md](plans/DEPLOY_INSTRUCTIONS.md)
 - **Архитектура** → [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
@@ -94,7 +101,7 @@
 
 ---
 
-## 💾 Версия: 1.4.1
+## 💾 Версия: 1.5.0
 
 - **Статус:** ✅ Финализирован
 - **Стек:** ESP32 (C++/PlatformIO) + Node.js/Express + React Native/Expo

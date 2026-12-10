@@ -1,6 +1,8 @@
 
 // Для delay()
 #include <Arduino.h>
+// esp_reset_reason_t / ESP_RST_* — для расшифровки причины сброса в журнале
+#include <esp_system.h>
 // FreeRTOS primitives (mutex for SD access)
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -158,6 +160,12 @@ void flushEventLogsToSD(bool force) {
 
 // ============ СОХРАНЕНИЕ СОБЫТИЙ ============
 
+// Монотонная версия журнала: инкрементируется при каждом новом событии.
+// Читается веб-сервером (getLogVersion) для push-уведомления WS-клиентов.
+static volatile uint32_t s_logVersion = 0;
+
+uint32_t getLogVersion() { return s_logVersion; }
+
 /// Сохраняет событие в журнал (перегрузка с двумя параметрами)
 void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param) {
   saveEventLog(level, eventType, param, 0);
@@ -173,11 +181,19 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
   static EventLog lastPersisted = {0};
   static uint16_t repeatCount = 0;
 
-  // Получаем текущую дату/время (безопасно — может вызываться до инициализации RTC)
+  // Получаем текущую дату/время (безопасно — может вызываться до инициализации RTC).
+  // Время берём из кэша главного цикла: saveEventLog вызывается и из сетевых задач
+  // (web/MQTT), а прямой rtc.now() из другой задачи конфликтует по I2C (общая шина
+  // с LCD) с главным циклом и может дать «мусорное» время.
   DateTime now;
   extern SystemFlags flags;
+  extern uint32_t getRtcNowCached();
   if (flags.rtcInitialized) {
-    now = rtc.now();
+    uint32_t nowSec = getRtcNowCached();
+    if (nowSec == 0) {
+      nowSec = rtc.now().unixtime();  // кэш ещё не готов — редкий ранний вызов
+    }
+    now = DateTime(nowSec);
   } else {
     // RTC ещё не инициализирован — используем заглушку и избегаем I2C-вызова
     now = DateTime(1970, 1, 1, 0, 0, 0);
@@ -197,6 +213,7 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
   eventLogs[eventLogIndex] = entry;
   int savedIndex = eventLogIndex;
   eventLogIndex = (eventLogIndex + 1) % EVENT_LOG_BUFFER_SIZE;
+  s_logVersion++;  // сигнал WS-клиентам о новом событии
 
   // Debug: log to Serial that we saved to RAM
   Serial.printf("[EventLog] saved to RAM idx=%d type=%d level=%d param=%u src=%u\n", savedIndex, eventType, level, (unsigned int)param, additionalInfo);
@@ -215,6 +232,9 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
       case EVENT_FILTER_WASH_START: return LOG_FILTER_MANUAL;
       case EVENT_WIFI_CONNECTED: return LOG_FILTER_WIFI;
       case EVENT_WIFI_AP_STARTED: return LOG_FILTER_WIFI;
+      case EVENT_WIFI_DISCONNECTED: return LOG_FILTER_WIFI;
+      case EVENT_MQTT_CONNECTED: return LOG_FILTER_WIFI;
+      case EVENT_MQTT_DISCONNECTED: return LOG_FILTER_WIFI;
       case EVENT_SYSTEM_START:
       case EVENT_SYSTEM_STOP: return LOG_FILTER_STATECHANGE;
       case EVENT_SYSTEM_STATE_CHANGE:
@@ -222,6 +242,7 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
       case EVENT_RUNTIME_STATE_RESTORED:
       case EVENT_RUNTIME_RESTORE_REPEATED:
       case EVENT_WATER_RETREATMENT: return LOG_FILTER_STATECHANGE;
+      case EVENT_RESET_REASON: return LOG_FILTER_STATECHANGE;
       default: return 0;
     }
   };    
@@ -240,16 +261,14 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
 
   if (shouldWrite) {
     SdLockGuard _sd;  // сериализуем доступ к SD/SPI
-    // dedupe: same event within same minute?
+    // Дедупликация по факту смены события (edge-triggered): подавляем подряд
+    // идущие одинаковые события независимо от времени. Первое событие пишем
+    // полностью, последующие повторы только считаем; сводка о повторах
+    // записывается перед следующим отличающимся событием.
     if (entry.eventType == lastPersisted.eventType &&
         entry.eventParam == lastPersisted.eventParam &&
         entry.level == lastPersisted.level &&
-        entry.additionalInfo == lastPersisted.additionalInfo &&
-        entry.day == lastPersisted.day &&
-        entry.month == lastPersisted.month &&
-        entry.year == lastPersisted.year &&
-        entry.hour == lastPersisted.hour &&
-        entry.minute == lastPersisted.minute) {
+        entry.additionalInfo == lastPersisted.additionalInfo) {
       repeatCount++;
       return; // skip writing duplicate
     }
@@ -299,6 +318,9 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
       // SPIFFS support dropped: nothing more we can do
       Serial.printf("[ERROR] Failed to save event %d\n", eventType);
     }
+
+    // Запоминаем последнее записанное событие для дедупликации повторов
+    lastPersisted = entry;
   } else {
     Serial.printf("[DEBUG] Event %d skipped by log filter\n", eventType);
   }
@@ -895,6 +917,9 @@ const char* getEventText(uint16_t eventCode) {
     case EVENT_WIFI_CONNECTED:     return "Wi-Fi connected";
     case EVENT_WIFI_AP_STARTED:    return "Wi-Fi AP started";
     case EVENT_BACKWASH_DRY_RUN:   return "Backwash dry run detected";
+    case EVENT_MQTT_DISCONNECTED:  return "MQTT disconnected";
+    case EVENT_MQTT_CONNECTED:     return "MQTT connected";
+    case EVENT_WIFI_DISCONNECTED:  return "Wi-Fi disconnected";
     // Новые типы событий (добавлены при расширении диагностики):
     // сухой ход насосов, синхронизация времени по NTP, смена часового пояса,
     // слабый сигнал Wi-Fi — используются в журнале и push-уведомлениях.
@@ -904,7 +929,70 @@ const char* getEventText(uint16_t eventCode) {
     case EVENT_NTP_SYNC_FAILED:    return "NTP sync failed";
     case EVENT_TIMEZONE_CHANGED:   return "Timezone changed";
     case EVENT_WIFI_WEAK_SIGNAL:   return "Wi-Fi weak signal";
+    case EVENT_RESET_REASON:       return "Reset reason";
     default:                       return "Unknown event";
+  }
+}
+
+// ============ КАТЕГОРИИ (ГРУППЫ) СОБЫТИЙ ============
+
+/// Определяет группу события по его типу. Группы помогают персоналу
+/// ориентироваться в журнале и фильтровать его по смыслу.
+EventCategory getEventCategory(uint8_t eventType) {
+  switch (eventType) {
+    // Автоматика (технологический процесс обработки воды)
+    case EVENT_SYSTEM_STATE_CHANGE:
+    case EVENT_FILTER_WASH_START:
+    case EVENT_WATER_RETREATMENT:
+    case EVENT_BACKWASH_DRY_RUN:
+    case EVENT_RUNTIME_STATE_RESTORED:
+    case EVENT_RUNTIME_RESTORE_REPEATED:
+    case EVENT_PUMP1_DRYRUN:
+    case EVENT_PUMP2_DRYRUN:
+      return CAT_AUTOMATION;
+
+    // Сеть и связь
+    case EVENT_WIFI_CONNECTED:
+    case EVENT_WIFI_DISCONNECTED:
+    case EVENT_WIFI_AP_STARTED:
+    case EVENT_WIFI_WEAK_SIGNAL:
+    case EVENT_MQTT_CONNECTED:
+    case EVENT_MQTT_DISCONNECTED:
+    case EVENT_NTP_SYNC_SUCCESS:
+    case EVENT_NTP_SYNC_FAILED:
+    case EVENT_TIMEZONE_CHANGED:
+      return CAT_NETWORK;
+
+    // Аварии и ошибки
+    case EVENT_EMERGENCY:
+    case EVENT_SENSOR_ERROR:
+      return CAT_ALARM;
+
+    // Системные события (по умолчанию)
+    default:
+      return CAT_SYSTEM;
+  }
+}
+
+/// Возвращает текстовый тег группы, например "[NET]"
+const char* getEventCategoryTag(uint8_t eventType) {
+  switch (getEventCategory(eventType)) {
+    case CAT_AUTOMATION: return "[AUTO]";
+    case CAT_NETWORK:    return "[NET]";
+    case CAT_ALARM:      return "[ALRM]";
+    case CAT_SYSTEM:
+    default:             return "[SYS]";
+  }
+}
+
+/// Возвращает читаемое имя группы, например "Network"
+const char* getEventCategoryName(uint8_t eventType) {
+  switch (getEventCategory(eventType)) {
+    case CAT_AUTOMATION: return "Automation";
+    case CAT_NETWORK:    return "Network";
+    case CAT_ALARM:      return "Alarm";
+    case CAT_SYSTEM:
+    default:             return "System";
   }
 }
 
@@ -948,8 +1036,11 @@ static const char* getLogSourceString(LogSource src) {
 
 void getEventTypeLong(LogLevel level, uint8_t eventType, uint16_t param, char* buffer, uint8_t size) {
   if (!buffer || size == 0) return;
-  // Start with short description to include level prefix
-  getEventTypeShort(level, eventType, param, buffer, size);
+  // Начинаем с группового тега, затем короткое описание с префиксом уровня,
+  // например "[NET] [I] Wi-Fi connected".
+  char shortDesc[48];
+  getEventTypeShort(level, eventType, param, shortDesc, sizeof(shortDesc));
+  snprintf(buffer, size, "%s %s", getEventCategoryTag(eventType), shortDesc);
   // Append parameter details for certain events
   char extra[80] = "";
   switch(eventType) {
@@ -970,10 +1061,14 @@ void getEventTypeLong(LogLevel level, uint8_t eventType, uint16_t param, char* b
       break;
     }
     case EVENT_SETTINGS_CHANGE: {
-      // param may hold setting id, but new value stored in additionalInfo
-      char setDesc[32];
-      getSettingDescription(param, setDesc, sizeof(setDesc));
-      snprintf(extra, sizeof(extra), "; %s", setDesc);
+      // param может содержать код настройки, но при общих системных изменениях
+      // равен SETTING_GENERIC — тогда конкретное описание не выводим (иначе
+      // param=0 ошибочно отображался как "Settling").
+      if (param != SETTING_GENERIC && param <= SETTING_TIMER_BACKWASH) {
+        char setDesc[32];
+        getSettingDescription(param, setDesc, sizeof(setDesc));
+        snprintf(extra, sizeof(extra), "; %s", setDesc);
+      }
       break;
     }
     // Параметрические расшифровки для новых событий (добавлены сегодня):
@@ -999,6 +1094,11 @@ void getEventTypeLong(LogLevel level, uint8_t eventType, uint16_t param, char* b
       snprintf(extra, sizeof(extra), "; attempts=%u", (unsigned)param);
       break;
     }
+    case EVENT_MQTT_CONNECTED: {
+      // param содержит длительность простоя связи в минутах
+      snprintf(extra, sizeof(extra), "; downtime=%um", (unsigned)param);
+      break;
+    }
     case EVENT_TIMEZONE_CHANGED: {
       // param закодирован как (таймзона + 128) — показываем UTC+/-N
       snprintf(extra, sizeof(extra), "; tz=UTC%+d", (int)param - 128);
@@ -1019,6 +1119,25 @@ void getEventTypeLong(LogLevel level, uint8_t eventType, uint16_t param, char* b
     case EVENT_RUNTIME_RESTORE_REPEATED: {
       // param содержит накопленное количество восстановлений после сбоев питания
       snprintf(extra, sizeof(extra), "; count=%u", (unsigned)param);
+      break;
+    }
+    case EVENT_RESET_REASON: {
+      // param содержит код esp_reset_reason_t — расшифровываем в класс сброса
+      const char* rtxt = "unknown";
+      switch ((esp_reset_reason_t)param) {
+        case ESP_RST_POWERON:   rtxt = "power-on";  break;
+        case ESP_RST_EXT:       rtxt = "external";  break;
+        case ESP_RST_SW:        rtxt = "software";  break;
+        case ESP_RST_PANIC:     rtxt = "panic";     break;
+        case ESP_RST_INT_WDT:   rtxt = "int-wdt";   break;
+        case ESP_RST_TASK_WDT:  rtxt = "task-wdt";  break;
+        case ESP_RST_WDT:       rtxt = "wdt";       break;
+        case ESP_RST_DEEPSLEEP: rtxt = "deepsleep"; break;
+        case ESP_RST_BROWNOUT:  rtxt = "brownout";  break;
+        case ESP_RST_SDIO:      rtxt = "sdio";      break;
+        default: break;
+      }
+      snprintf(extra, sizeof(extra), "; %s", rtxt);
       break;
     }
     default:

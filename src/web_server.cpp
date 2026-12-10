@@ -13,6 +13,7 @@
 #include "state_machine.h"
 #include "emergency.h"
 #include "timers.h"
+#include "ota_update.h"
 
 extern Preferences preferences;
 
@@ -36,6 +37,8 @@ static String safeGetPref(const char *key, const String &def = "") {
 // Добавляет в JSON статуса диагностику восстановления после сбоя питания:
 // признак "вода обработана" и счётчик восстановлений режима.
 static void addRuntimeInfo(DynamicJsonDocument& doc, SystemFlags& flags) {
+  // Версия прошивки — для отображения и проверки обновлений в UI
+  doc["version"] = FIRMWARE_VERSION;
   JsonObject rt = doc.createNestedObject("runtime");
   rt["water_treated"] = flags.waterTreated ? 1 : 0;
   rt["restore_count"] = getRuntimeRestoreCount();
@@ -91,6 +94,22 @@ static void webMonitorPeriodic();
 void webServerPeriodic() {
   broadcastStatus();
   webMonitorPeriodic();
+  // Обслуживание отложенной перезагрузки после успешного OTA-обновления
+  otaLoop();
+
+  // Push-уведомление WS-клиентам о новых событиях журнала: окно "View logs"
+  // обновляется мгновенно, а не ждёт опроса. Рассылаем из главного цикла —
+  // это безопасный контекст для ws.textAll; не чаще 1 раза в секунду.
+  static uint32_t lastLogVersion = 0;
+  static unsigned long lastLogNotifyMs = 0;
+  uint32_t lv = getLogVersion();
+  if (lv != lastLogVersion) {
+    lastLogVersion = lv;
+    if (ws.count() > 0 && millis() - lastLogNotifyMs >= 1000) {
+      lastLogNotifyMs = millis();
+      ws.textAll("{\"type\":\"logs\"}");
+    }
+  }
 }
 
 
@@ -207,22 +226,13 @@ static void broadcastStatus() {
   extern uint32_t currentOzonationRemaining;
   extern uint32_t currentSetlingRemaining;
   extern uint32_t currentBackwashRemaining;
-  extern unsigned long filterOperationStartTime;
-  extern uint32_t filterCleaningInterval;
   extern SystemFlags flags;
   JsonObject timers = doc.createNestedObject("timers");
   timers["aeration"] = currentAerationRemaining;
   timers["ozonation"] = currentOzonationRemaining;
   timers["settling"] = currentSetlingRemaining;
   timers["backwash"] = currentBackwashRemaining;
-  {
-    uint32_t filterRemaining = 0;
-    if (!flags.filterCleaningNeeded && filterOperationStartTime != 0) {
-      unsigned long elapsedSec = (millis() - filterOperationStartTime) / 1000UL;
-      filterRemaining = (elapsedSec < filterCleaningInterval) ? (filterCleaningInterval - elapsedSec) : 0;
-    }
-    timers["filterRemaining"] = filterRemaining;
-  }
+  timers["filterRemaining"] = getFilterPeriodRemainingSeconds();
 
   // Флаги, связанные с основным экраном
   JsonObject f = doc.createNestedObject("flags");
@@ -307,22 +317,13 @@ static void sendStatusNow() {
   extern uint32_t currentOzonationRemaining;
   extern uint32_t currentSetlingRemaining;
   extern uint32_t currentBackwashRemaining;
-  extern unsigned long filterOperationStartTime;
-  extern uint32_t filterCleaningInterval;
   extern SystemFlags flags;
   JsonObject timers = doc.createNestedObject("timers");
   timers["aeration"] = currentAerationRemaining;
   timers["ozonation"] = currentOzonationRemaining;
   timers["settling"] = currentSetlingRemaining;
   timers["backwash"] = currentBackwashRemaining;
-  {
-    uint32_t filterRemaining = 0;
-    if (!flags.filterCleaningNeeded && filterOperationStartTime != 0) {
-      unsigned long elapsedSec = (millis() - filterOperationStartTime) / 1000UL;
-      filterRemaining = (elapsedSec < filterCleaningInterval) ? (filterCleaningInterval - elapsedSec) : 0;
-    }
-    timers["filterRemaining"] = filterRemaining;
-  }
+  timers["filterRemaining"] = getFilterPeriodRemainingSeconds();
 
   // Флаги для главного экрана
   JsonObject f = doc.createNestedObject("flags");
@@ -434,6 +435,8 @@ static bool applyRelayToggleByName(const String& name, uint16_t& opCode) {
       opCode = MANUAL_BACKWASH_OFF;
     } else {
       turnOnBackwash();
+      // Ручная промывка = фильтр промыт: сбрасываем отсчёт периода.
+      markFilterWashedNow();
       if (!getRelayState(1)) {
         turnOnPump2();
         saveEventLog(LOG_INFO, EVENT_MANUAL_OPERATION, MANUAL_PUMP2_ON, SRC_WEB);
@@ -646,22 +649,13 @@ static void handleStatus(AsyncWebServerRequest* request) {
   extern uint32_t currentOzonationRemaining;
   extern uint32_t currentSetlingRemaining;
   extern uint32_t currentBackwashRemaining;
-  extern unsigned long filterOperationStartTime;
-  extern uint32_t filterCleaningInterval;
   extern SystemFlags flags;
   JsonObject timers = doc.createNestedObject("timers");
   timers["aeration"] = currentAerationRemaining;
   timers["ozonation"] = currentOzonationRemaining;
   timers["settling"] = currentSetlingRemaining;
   timers["backwash"] = currentBackwashRemaining;
-  {
-    uint32_t filterRemaining = 0;
-    if (!flags.filterCleaningNeeded && filterOperationStartTime != 0) {
-      unsigned long elapsedSec = (millis() - filterOperationStartTime) / 1000UL;
-      filterRemaining = (elapsedSec < filterCleaningInterval) ? (filterCleaningInterval - elapsedSec) : 0;
-    }
-    timers["filterRemaining"] = filterRemaining;
-  }
+  timers["filterRemaining"] = getFilterPeriodRemainingSeconds();
 
   // flags for main screen
   JsonObject f = doc.createNestedObject("flags");
@@ -1122,7 +1116,7 @@ static void handlePostAdminTokenBody(AsyncWebServerRequest* request, uint8_t* da
   }
   bool ok = preferences.putString(PREF_KEY_ADMIN_TOKEN, String(new_token));
   Serial.printf("[Web] admin token putString result=%d\n", ok);
-  saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, 0);
+  saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, SETTING_GENERIC);
   request->send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -1203,7 +1197,7 @@ static void handlePostMqttBody(AsyncWebServerRequest* request, uint8_t* data, si
   preferences.putBool(PREF_KEY_MQTT_SECURE, secure);
   preferences.putUInt(PREF_KEY_MQTT_TLS_PORT, (uint32_t)tls_port);
   preferences.putBool(PREF_KEY_MQTT_INSECURE, requestedInsecure);
-  saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, 0);
+  saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, SETTING_GENERIC);
   // Reset reconnect backoff so new settings take effect immediately
   vqtt_resetReconnectBackoff();
   request->send(200, "application/json", "{\"ok\":true}\n");
@@ -1704,6 +1698,109 @@ void initWebServer() {
       }
     }
   );
+
+  // ---- Firmware OTA: загрузка .bin через браузер и прошивка ----
+  // POST /api/firmware_upload  (multipart/form-data, поле "file")
+  // Авторизация: admin-токен (query/field "token") ИЛИ активная settings-сессия.
+  static uint8_t fwUploadStatus = 0;  // 0=нет файла, 1=не авторизован, 2=ошибка, 3=успех
+  static bool fwUploadActive = false;
+  server.on("/api/firmware_upload", HTTP_POST,
+    [](AsyncWebServerRequest* request) {
+      if (fwUploadStatus == 1) {
+        request->send(403, "application/json", "{\"error\":\"unauthorized\"}");
+      } else if (fwUploadStatus == 2) {
+        String out = "{\"error\":\"";
+        out += otaLastError();
+        out += "\"}";
+        request->send(400, "application/json", out);
+      } else if (fwUploadStatus == 3) {
+        request->send(200, "application/json",
+                    "{\"ok\":true,\"message\":\"firmware written, rebooting\"}");
+      } else {
+        request->send(400, "application/json", "{\"error\":\"no firmware file\"}");
+      }
+      fwUploadStatus = 0;
+    },
+    [](AsyncWebServerRequest* request, const String& filename,
+       size_t index, uint8_t* data, size_t len, bool final) {
+      if (index == 0) {
+        fwUploadStatus = 0;
+        fwUploadActive = false;
+        String tok = "";
+        if (request->hasParam("token")) tok = request->getParam("token")->value();
+        else if (request->hasParam("token", true)) tok = request->getParam("token", true)->value();
+        if (!hasValidSettingsSession(request) && !isValidAdminTokenValue(tok)) {
+          Serial.println("[Web] firmware_upload: unauthorized");
+          fwUploadStatus = 1;
+          return;
+        }
+        if (filename.indexOf("..") >= 0) {
+          Serial.println("[Web] firmware_upload: invalid filename");
+          fwUploadStatus = 2;
+          return;
+        }
+        if (otaInProgress()) {
+          Serial.println("[Web] firmware_upload: another update in progress");
+          fwUploadStatus = 2;
+          return;
+        }
+        prepareForOta("http");
+        if (!otaBegin(0)) {
+          Serial.printf("[Web] firmware_upload: begin failed: %s\n", otaLastError());
+          fwUploadStatus = 2;
+          return;
+        }
+        fwUploadActive = true;
+        Serial.printf("[Web] firmware_upload: started (%s)\n", filename.c_str());
+      }
+      if (!fwUploadActive) return;
+      if (len > 0 && !otaWrite(data, len)) {
+        Serial.printf("[Web] firmware_upload: write failed: %s\n", otaLastError());
+        otaAbort();
+        fwUploadActive = false;
+        fwUploadStatus = 2;
+        return;
+      }
+      if (final) {
+        fwUploadActive = false;
+        if (otaFinish()) {
+          fwUploadStatus = 3;
+          Serial.println("[Web] firmware_upload: OK, reboot scheduled");
+        } else {
+          fwUploadStatus = 2;
+          Serial.printf("[Web] firmware_upload: finish failed: %s\n", otaLastError());
+        }
+      }
+    }
+  );
+
+  // ---- Firmware OTA из файла на SD-карте ----
+  // POST /api/firmware_from_sd[?name=/firmware.bin]
+  server.on("/api/firmware_from_sd", HTTP_POST, [](AsyncWebServerRequest* request) {
+    String tok = "";
+    if (request->hasParam("token")) tok = request->getParam("token")->value();
+    else if (request->hasParam("token", true)) tok = request->getParam("token", true)->value();
+    if (!hasValidSettingsSession(request) && !isValidAdminTokenValue(tok)) {
+      request->send(403, "application/json", "{\"error\":\"unauthorized\"}");
+      return;
+    }
+    if (otaInProgress()) {
+      request->send(409, "application/json", "{\"error\":\"update already in progress\"}");
+      return;
+    }
+    String path = "/firmware.bin";
+    if (request->hasParam("name")) path = request->getParam("name")->value();
+    const char* err = nullptr;
+    if (otaFlashFromSd(path.c_str(), err)) {
+      request->send(200, "application/json",
+                    "{\"ok\":true,\"message\":\"firmware written, rebooting\"}");
+    } else {
+      String out = "{\"error\":\"";
+      out += (err ? err : "update failed");
+      out += "\"}";
+      request->send(400, "application/json", out);
+    }
+  });
 
   server.begin();
   Serial.println("[Web] Async server started on port 80");

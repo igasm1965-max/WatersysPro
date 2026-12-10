@@ -12,6 +12,7 @@
 
 ## 2. Firmware Gate
 - [x] `platformio run` проходит без ошибок (профили `esp32dev` и `esp32dev-prod` собираются; прогон в CI).
+- [x] Релизный бинарник собран скриптом `scripts/make_release.py` (окружение `esp32dev-prod`, артефакты и SHA256 в `dist/`, при необходимости merged full-flash образ).
 - [x] Нет локальных привязок в production-конфиге (`upload_port` и локальные dev-параметры вынесены из production-профиля).
 - [x] Проверены критичные сценарии FSM и аварийных состояний.
 - [x] Проверена MQTT/TLS связность в target окружении (plain `m1.wqpt.ru:19160` + TLS `:19161`, пиннинг CA ISRG Root X1).

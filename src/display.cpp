@@ -9,6 +9,7 @@
 #include "structures.h"
 #include "menu.h"
 #include "encoder.h"
+#include "prefs.h"
 #include <esp_task_wdt.h>
 
 // ============ FORWARD DECLARATIONS ============
@@ -20,7 +21,6 @@ static void displayFilterWashScreen3();
 static void displayFilterWashScreen4();
 void drawProgressBar(int x, int y, int width, int percent);
 extern void checkEncoderForMenu();
-extern void restoreSystemStateAfterMenu();
 extern sMenuItem mainMenu[];
 extern const int mainMenuLength;
 
@@ -230,74 +230,12 @@ int inputValESP32(const char* title, int minVal, int maxVal, int initialVal) {
   return inputVal(title, minVal, maxVal, initialVal);
 }
 
-/// Вход в режим меню
-void enterMenu() {
-  extern SystemFlags flags;
-  extern unsigned long loopStartTime;
-  flags.inMenu = true;
-  esp_task_wdt_delete(NULL);  // Отключаем WDT на время блокирующего меню
-  runMenu(mainMenu, mainMenuLength, mkRoot);
-  esp_task_wdt_add(NULL);     // Включаем WDT обратно
-  esp_task_wdt_reset();
-  flags.inMenu = false;
-  loopStartTime = millis();
-  forceRedisplay();
-}
-
-/// Выход из режима меню
-void exitMenu() {
-  extern SystemFlags flags;
-  flags.inMenu = false;
-  forceRedisplay();
-}
-
-/// Обработка меню (обёртка)
-void handleMenu() {
-  enterMenu();
-}
-
-/// Отображение меню (обёртка)
-void displayMenu() {
-  runMenu(mainMenu, mainMenuLength, mkRoot);
-}
-
-/// Обновление отображения меню (обёртка)
-void updateMenuDisplay() {
-  // Перерисовка выполняется внутри showMenu()
-}
-
-/// Обработка выбора в меню (обёртка)
-void handleMenuSelection() {
-  // Логика выбора реализована в showMenu()
-}
-
-/// Вход в режим меню с сохранением состояния
-void enterMenuMode() {
-  extern SystemFlags flags;
-  flags.inMenu = true;
-  esp_task_wdt_delete(NULL);  // Отключаем WDT на время меню
-}
-
-/// Выход из режима меню с восстановлением состояния
-void exitMenuMode() {
-  extern SystemFlags flags;
-  extern unsigned long loopStartTime;
-  esp_task_wdt_add(NULL);     // Включаем WDT обратно
-  esp_task_wdt_reset();
-  flags.inMenu = false;
-  loopStartTime = millis();
-  restoreSystemStateAfterMenu();
-  forceRedisplay();
-}
-
-/// Безопасное выполнение операции в меню
-void safeMenuOperation() {
-  extern unsigned long loopStartTime;
-  enterMenuMode();
-  runMenu(mainMenu, mainMenuLength, mkRoot);
-  exitMenuMode();
-  loopStartTime = millis();
-}
+// Legacy menu-control wrappers (enterMenu/exitMenu/handleMenu/displayMenu/
+// updateMenuDisplay/handleMenuSelection/enterMenuMode/exitMenuMode/
+// safeMenuOperation) removed: they were never called (the data-driven menu is
+// driven by runMenu() from onEncoderRight()), and they manipulated the TWDT
+// subscription around a blocking menu, which caused spurious Task watchdog
+// resets. See onEncoderRight() in src/encoder.cpp.
 
 /// Выводит информацию о промывке фильтра
 void displayFilterWashInfo() {
@@ -370,7 +308,6 @@ static void displayFilterWashScreen1() {
   extern SafeLCD lcd;
   extern RTC_DS3231 rtc;
   extern SystemFlags flags;
-  extern unsigned long filterOperationStartTime;
   extern uint32_t filterCleaningInterval;
   // FSM state migrated to systemContext.currentState
   extern uint32_t currentBackwashRemaining;
@@ -399,21 +336,14 @@ static void displayFilterWashScreen1() {
     lcd.print("Not set ");
   else if (flags.filterCleaningNeeded)
     lcd.print("NOW!     ");
-  else if (filterOperationStartTime == 0)
-    lcd.print("0:00:00:00");
   else {
-    unsigned long cleaningPeriodMs = filterCleaningInterval * 1000UL;
-    unsigned long elapsed = millis() - filterOperationStartTime;
-    if (elapsed > cleaningPeriodMs) elapsed = cleaningPeriodMs;
-    unsigned long remaining = (cleaningPeriodMs > elapsed) ? (cleaningPeriodMs - elapsed) : 0;
+    unsigned long totalSeconds = getFilterPeriodRemainingSeconds();
 
-    unsigned long totalSeconds = remaining / 1000;
     unsigned long days = totalSeconds / (24UL * 3600UL);
     totalSeconds %= (24UL * 3600UL);
     unsigned long hours = totalSeconds / 3600UL;
     totalSeconds %= 3600UL;
     unsigned long minutes = totalSeconds / 60UL;
-    unsigned long seconds = totalSeconds % 60UL;
 
     if (days > 99)
       lcd.print(">99d    ");
@@ -747,40 +677,9 @@ int getSelectedMenuItem() {
   return getSelectedMenuItemIndex();
 }
 
-/// Построение главного меню
-void buildMainMenu() {
-  extern SystemFlags flags;
-  extern unsigned long loopStartTime;
-  flags.inMenu = true;
-  esp_task_wdt_delete(NULL);  // Отключаем WDT на время меню
-  runMenu(mainMenu, mainMenuLength, mkRoot);
-  esp_task_wdt_add(NULL);     // Включаем WDT обратно
-  esp_task_wdt_reset();
-  flags.inMenu = false;
-  loopStartTime = millis();
-}
-
-/// Построение меню настроек
-void buildSettingsMenu() {
-  extern SystemFlags flags;
-  flags.inMenu = true;
-  showMenuByParent(mainMenu, mainMenuLength, mksettingUpTimers);
-  flags.inMenu = false;
-}
-
-/// Построение меню информации о системе
-void buildInfoMenu() {
-  extern SafeLCD lcd;
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("System Info");
-  lcd.setCursor(0, 1);
-  lcd.print("ESP32 Water v12");
-  lcd.setCursor(0, 2);
-  lcd.print("Menu via encoder");
-  lcd.setCursor(0, 3);
-  lcd.print("Rotate to enter");
-}
+// Legacy menu builders (buildMainMenu/buildSettingsMenu/buildInfoMenu) removed:
+// they were never called and buildMainMenu() also toggled the TWDT subscription
+// around a blocking menu (see src/encoder.cpp onEncoderRight()).
 
 // ============ УПРАВЛЕНИЕ МЕНЮ ============
 

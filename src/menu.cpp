@@ -595,7 +595,13 @@ void DateTimeSettingsHandler() {
       
       inputTime("Set Time", h, m, s);
       
-      rtc.adjust(DateTime(now.year(), now.month(), now.day(), h, m, s));
+      // Сдвигаем опорную отметку периода промывки на дельту установки времени,
+      // иначе ручная правка часов «прыгает» в отсчёте периода.
+      DateTime before = rtc.now();
+      DateTime updated(now.year(), now.month(), now.day(), h, m, s);
+      rtc.adjust(updated);
+      extern void adjustBackwashTimestamp(int64_t deltaSeconds);
+      adjustBackwashTimestamp((int64_t)updated.unixtime() - (int64_t)before.unixtime());
       
       showSavedMessage();
       break;
@@ -608,7 +614,12 @@ void DateTimeSettingsHandler() {
       
       inputDate("Set Date", d, m, y);
       
-      rtc.adjust(DateTime(y, m, d, now.hour(), now.minute(), now.second()));
+      // Сдвигаем опорную отметку периода промывки на дельту установки даты.
+      DateTime before = rtc.now();
+      DateTime updated(y, m, d, now.hour(), now.minute(), now.second());
+      rtc.adjust(updated);
+      extern void adjustBackwashTimestamp(int64_t deltaSeconds);
+      adjustBackwashTimestamp((int64_t)updated.unixtime() - (int64_t)before.unixtime());
       
       showSavedMessage();
       break;
@@ -964,6 +975,8 @@ void ManualOperation() {
               newState = !getRelayState(5);
               if (newState) {
                 turnOnBackwash();
+                // Ручная промывка = фильтр промыт: сбрасываем отсчёт периода.
+                markFilterWashedNow();
                 if (!getRelayState(1)) {
                   turnOnPump2();
                   startPump2EmergencyMonitoring();

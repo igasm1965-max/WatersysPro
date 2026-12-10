@@ -298,6 +298,8 @@ static void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     bool newState = (p == "on");
     if (newState) {
       turnOnBackwash();
+      // Ручная промывка = фильтр промыт: сбрасываем отсчёт периода.
+      markFilterWashedNow();
       if (!getRelayState(RELAY_PUMP2)) {
         turnOnPump2();
         saveEventLog(LOG_INFO, EVENT_MANUAL_OPERATION, MANUAL_PUMP2_ON, SRC_MQTT);
@@ -357,6 +359,20 @@ static bool internetReachable() {
   return false;
 }
 
+// --- Edge-triggered network logging: одно событие на эпизод недоступности ---
+static bool mqttUnavailableLogged = false;  ///< потеря связи уже залогирована в текущем эпизоде
+static unsigned long mqttDownSinceMs = 0;   ///< начало текущего эпизода недоступности
+
+/// Логирует недоступность MQTT ровно один раз за эпизод (edge-triggered),
+/// чтобы не плодить одинаковые записи на каждом цикле give-up (каждые 5 минут).
+static void markMqttUnavailable() {
+  if (mqttUnavailableLogged) return;
+  mqttUnavailableLogged = true;
+  mqttDownSinceMs = millis();
+  saveEventLog(LOG_WARNING, EVENT_MQTT_DISCONNECTED, 0);
+  Serial.println("[VQTT] Logged MQTT unavailable (once per episode)");
+}
+
 // MQTT Connection routine
 static void connectToBroker() {
   // Re-entry guard: prevent concurrent connect attempts
@@ -392,6 +408,7 @@ static void connectToBroker() {
       mqttReconnectCount = 0;
       mqttGiveupUntilMs = millis() + MQTT_GIVEUP_INTERVAL_MS;
       Serial.printf("[VQTT] No internet, giving up until +%lums\n", MQTT_GIVEUP_INTERVAL_MS);
+      markMqttUnavailable();
     }
     return;
   }
@@ -531,8 +548,12 @@ static void connectToBroker() {
                   tlsCode, tlsErr[0] ? tlsErr : "n/a");
   }
 
-  // Задача не снималась с WDT — просто сбрасываем счётчик после connect
-  esp_task_wdt_reset();
+  // Задача vqtt НЕ подписана на TWDT — прямой вызов esp_task_wdt_reset() из неё
+  // писал "task not found" в лог. Сбрасываем счётчик только если задача реально
+  // подписана (в текущей конфигурации — нет).
+  if (esp_task_wdt_status(NULL) == ESP_OK) {
+    esp_task_wdt_reset();
+  }
   
   if (connectOk) {
     Serial.println("[VQTT] ✓ Connected to broker!");
@@ -540,7 +561,17 @@ static void connectToBroker() {
     // Reset reconnect counters on successful connection
     mqttReconnectCount = 0;
     mqttGiveupUntilMs = 0;
-    saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, 0);
+
+    // Восстановление связи логируем один раз (это переход disconnected->connected),
+    // с длительностью простоя, если связь до этого пропадала.
+    {
+      unsigned int downtimeMin = 0;
+      if (mqttUnavailableLogged && mqttDownSinceMs > 0 && millis() > mqttDownSinceMs) {
+        downtimeMin = (unsigned int)((millis() - mqttDownSinceMs) / 60000UL);
+      }
+      saveEventLog(LOG_INFO, EVENT_MQTT_CONNECTED, (uint16_t)downtimeMin);
+      mqttUnavailableLogged = false;
+    }
     
     // Subscribe to commands with QoS 1 (guaranteed delivery)
     String cmdTopic = mqttTopicBase + "/cmd/#";
@@ -593,7 +624,7 @@ static void connectToBroker() {
     if (mqttReconnectCount >= MQTT_MAX_RECONNECT_ATTEMPTS) {
       mqttGiveupUntilMs = millis() + MQTT_GIVEUP_INTERVAL_MS;
       Serial.printf("[VQTT] Exceeded max reconnect attempts, giving up until +%lums\n", MQTT_GIVEUP_INTERVAL_MS);
-      saveEventLog(LOG_WARNING, EVENT_SETTINGS_CHANGE, 0);
+      markMqttUnavailable();
     }
   }
 
@@ -806,8 +837,6 @@ void vqtt_publishTelemetry() {
   extern uint32_t currentAerationRemaining;
   extern uint32_t currentSetlingRemaining;
   extern uint32_t currentBackwashRemaining;
-  extern unsigned long filterOperationStartTime;
-  extern uint32_t filterCleaningInterval;
 
   DynamicJsonDocument doc(768);
   doc["uptime"] = millis() / 1000;
@@ -842,15 +871,8 @@ void vqtt_publishTelemetry() {
   tmr["aeration"] = currentAerationRemaining;
   tmr["settling"] = currentSetlingRemaining;
   tmr["backwash"] = currentBackwashRemaining;
-  // Время до следующей промывки фильтра (секунды, 0 если не запущен)
-  if (filterOperationStartTime != 0 && filterCleaningInterval > 0) {
-    unsigned long elapsedSec = (millis() - filterOperationStartTime) / 1000UL;
-    uint32_t remaining = (elapsedSec < filterCleaningInterval)
-                         ? (filterCleaningInterval - (uint32_t)elapsedSec) : 0;
-    tmr["filter_next"] = remaining;
-  } else {
-    tmr["filter_next"] = 0;
-  }
+  // Время до следующей промывки фильтра (секунды, 0 если интервал не задан).
+  tmr["filter_next"] = getFilterPeriodRemainingSeconds();
   
   String out;
   serializeJson(doc, out);
