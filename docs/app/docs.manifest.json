@@ -9,6 +9,7 @@
   { "id": "sd", "title": "SD Integration", "group": "Docs", "path": "docs/SD_INTEGRATION.md" },
   { "id": "flashing", "title": "Прошивка устройства", "group": "Docs", "path": "docs/FLASHING_RU.md" },
   { "id": "notifications", "title": "Настройка уведомлений", "group": "Docs", "path": "docs/NOTIFICATIONS_SETUP_RU.md" },
+  { "id": "log-messages", "title": "Справочник сообщений (логи/уведомления)", "group": "Docs", "path": "docs/LOG_AND_NOTIFICATION_MESSAGES_RU.md" },
   { "id": "power-loss", "title": "Восстановление после сбоя питания", "group": "Docs", "path": "docs/POWER_LOSS_RECOVERY_RU.md" },
   { "id": "cloud", "title": "Подключение к облаку", "group": "Docs", "path": "docs/CLOUD_CONNECT_GUIDE_RU.md" },
   { "id": "release-checklist", "title": "Чек-лист релиза", "group": "Docs", "path": "docs/PRODUCTION_RELEASE_CHECKLIST.md" },

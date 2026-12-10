@@ -821,7 +821,7 @@ static void handleLegacy(AsyncWebServerRequest* request) {
   response->printf("</div>");
   response->printf("<div style=\"margin-top:10px;\"><a href=\"/\">Back</a> | <a href=\"/status\">JSON status</a></div>");
   response->printf("<div style=\"margin-top:8px;\"><a href=\"/api/sd_files\">List SD files (JSON)</a></div>");
-  response->printf("<div style=\"margin-top:4px;\"><a href=\"/api/sd_file?name=/events.log\">Download current log</a></div>");
+  response->printf("<div style=\"margin-top:4px;\"><a href=\"/api/active_log\">Download current log</a></div>");
   response->printf("<div style=\"margin-top:4px;font-size:smaller;color:gray\">Prune operation available in SPA or via POST to /api/logs</div>");
   response->printf("</body></html>");
   request->send(response);
@@ -1416,6 +1416,30 @@ void initWebServer() {
         }
         root.close();
       }
+
+      // Список файлов журнала в /logs (числовая схема log-NNNN.txt)
+      File logsDir = SD.open("/logs");
+      if (logsDir) {
+        File lf = logsDir.openNextFile();
+        while (lf) {
+          if (!lf.isDirectory()) {
+            String entry = String(lf.name());
+            if (entry.startsWith("/sd/")) entry = entry.substring(4);
+            entry += " (" + String(lf.size()) + " bytes)";
+            if (!first) out += ',';
+            first = false;
+            out += '"';
+            out += entry;
+            out += '"';
+            count++;
+          }
+          lf.close();
+          WDT_RESET();
+          delay(1);
+          lf = logsDir.openNextFile();
+        }
+        logsDir.close();
+      }
     }
 
     out += "]}"
@@ -1496,6 +1520,32 @@ void initWebServer() {
       request->send(500, "text/plain", "Internal Server Error");
       return;
     }
+    response->addHeader("Access-Control-Allow-Origin", "*");
+    request->send(response);
+  });
+
+  // Download the current (active) log file — числовая схема /logs/log-NNNN.txt
+  server.on("/api/active_log", HTTP_GET, [](AsyncWebServerRequest* request) {
+    extern bool sdPresent;
+    if (!sdPresent) { request->send(404, "text/plain", "no sd card"); return; }
+    String path = getActiveLogFilePath();
+    if (path.length() == 0) { request->send(404, "text/plain", "no active log"); return; }
+    {
+      SdLockGuard _sd;
+      if (!SD.exists(path)) { request->send(404, "text/plain", "not found"); return; }
+    }
+    Serial.printf("[Web] GET /api/active_log -> %s\n", path.c_str());
+    auto filePtr = std::make_shared<File>(SD.open(path, FILE_READ));
+    if (!*filePtr) { request->send(500, "text/plain", "failed to open file"); return; }
+    AsyncWebServerResponse* response = request->beginChunkedResponse(
+        "text/plain; charset=utf-8",
+        [filePtr](uint8_t* buffer, size_t maxLen, size_t index) -> size_t {
+          (void)index;
+          SdLockGuard _sd;
+          if (!*filePtr) return 0;
+          return filePtr->read(buffer, maxLen);
+        });
+    if (!response) { request->send(500, "text/plain", "Internal Server Error"); return; }
     response->addHeader("Access-Control-Allow-Origin", "*");
     request->send(response);
   });

@@ -159,6 +159,7 @@ void enterEmergencyMode(const char* message) {
   emergencyMessage[40] = '\0';
   
   saveEventLog(LOG_ERROR, EVENT_EMERGENCY, 0); // EVENT_EMERGENCY
+  flushEventLogsToSD(true);  // авария — фиксируем на SD немедленно
   Serial.printf("[EMERGENCY] %s\n", message);
   
   handleEmergency();

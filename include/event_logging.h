@@ -45,6 +45,19 @@ const char* getEventCategoryName(uint8_t eventType);
 /// Called automatically during initialization but can be invoked manually.
 void migrateOldBinaryLog();
 
+/// Инициализация подсистемы журнала: создаёт мьютекс ОЗУ-буфера и согласует
+/// номер активного файла журнала с NVS/каталогом SD. Вызывать из setup()
+/// после initSD() и перед loadEventLogs().
+void initEventLogging();
+
+/// Возвращает путь к активному файлу журнала (например, "/logs/log-0001.txt").
+/// Пустая строка, если журнал на SD недоступен.
+String getActiveLogFilePath();
+
+/// Принудительная ротация журнала: текущий активный файл становится архивом,
+/// создаётся новый с инкрементированным номером. Возвращает true при успехе.
+bool rotateEventLogFile();
+
 // ============ ЛОГИРОВАНИЕ СОБЫТИЙ ============
 
 /// Сохранение события в журнал (с двумя параметрами)

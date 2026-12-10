@@ -34,7 +34,9 @@ void initRTC() {
     
     // Логируем событие потери питания RTC
     extern void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param);
+    extern void flushEventLogsToSD(bool force);
     saveEventLog(LOG_ERROR, EVENT_RTC_LOST_POWER, 0);
+    flushEventLogsToSD(true);  // фиксируем критичное событие немедленно
   }
   
   flags.rtcInitialized = 1;

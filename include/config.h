@@ -324,6 +324,14 @@ void wdtReset();
 #define EVENT_LOG_BUFFER_SIZE 200  ///< Максимальное количество событий в ОЗУ-буфере
 #define EVENT_LOG_LINE_LEN 200     ///< Длина буфера строки журнала
 
+// ============ ФАЙЛЫ ЖУРНАЛА НА SD (числовая нумерация) ============
+// Активный журнал хранится как /logs/log-NNNN.txt (активный = максимальный
+// номер). Первая строка файла — заголовок с датой создания (для читаемости).
+// Счётчик номера файла хранится в NVS и согласуется с каталогом при старте.
+#define PREF_KEY_LOG_FILE_INDEX "log_idx"       ///< u32: номер активного файла журнала
+#define LOG_FILE_ROTATE_BYTES (128UL * 1024UL)  ///< Порог размера активного файла для ротации
+#define LOG_FILE_MAX_FILES 30                   ///< Сколько последних файлов журнала хранить
+
 // ============ LOGGING FILTERS ============
 #define LOG_FILTER_WIFI           (1UL << 0)  ///< Wi-Fi/connect events
 #define LOG_FILTER_MANUAL         (1UL << 1)  ///< Manual operations

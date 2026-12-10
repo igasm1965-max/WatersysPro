@@ -1341,7 +1341,9 @@ void performFactoryReset() {
       lcd.setCursor(0, 2);
       lcd.print("  Rebooting...");
       delay(2000);
-      
+
+      // Фиксируем буфер журнала на SD перед перезагрузкой.
+      flushEventLogsToSD(true);
       ESP.restart();
     } else if (action == eLeft || action == eRight) {
       // Отмена

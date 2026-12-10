@@ -41,6 +41,152 @@ static bool logsOnSD() {
 
 // forward declarations
 static const char* getLogSourceString(LogSource src);
+static int formatLogLine(const EventLog& e, int seconds, char* buf, size_t n);
+
+// ============ ЗАЩИТА ОЗУ-БУФЕРА ЖУРНАЛА ============
+// saveEventLog() вызывается из главного цикла, задачи AsyncTCP (web) и
+// MQTT-callback. Кольцевой буфер eventLogs/eventLogIndex защищаем отдельным
+// рекурсивным мьютексом (SdLockGuard покрывает только доступ к SD/SPI).
+static SemaphoreHandle_t s_logMux = nullptr;
+
+static void logMuxEnsure() {
+  if (s_logMux == nullptr) {
+    s_logMux = xSemaphoreCreateRecursiveMutex();
+  }
+}
+
+/// RAII-обёртка над рекурсивным мьютексом ОЗУ-буфера журнала.
+struct LogLockGuard {
+  bool locked;
+  explicit LogLockGuard() : locked(false) {
+    logMuxEnsure();
+    if (s_logMux) locked = (xSemaphoreTakeRecursive(s_logMux, portMAX_DELAY) == pdTRUE);
+  }
+  ~LogLockGuard() { if (locked) xSemaphoreGiveRecursive(s_logMux); }
+  LogLockGuard(const LogLockGuard&) = delete;
+  LogLockGuard& operator=(const LogLockGuard&) = delete;
+};
+
+// ============ ФАЙЛЫ ЖУРНАЛА НА SD (числовая нумерация) ============
+// Активный файл: /logs/log-NNNN.txt, активный = максимальный номер.
+// Первая строка файла — заголовок с датой создания (человекочитаемость).
+// Счётчик номера хранится в NVS и согласуется с каталогом при старте.
+static const char* LOG_DIR_PATH = "/logs";
+static uint32_t s_activeLogIndex = 0;  // номер активного файла (0 = не задан)
+
+/// Путь к файлу журнала по его номеру.
+static String logFilePath(uint32_t idx) {
+  char p[32];
+  snprintf(p, sizeof(p), "/logs/log-%04u.txt", (unsigned)idx);
+  return String(p);
+}
+
+/// Разбирает имя файла журнала вида "log-NNNN.txt" (допускается путь).
+static bool parseLogFileName(const String& name, uint32_t& idx) {
+  String base = name;
+  int slash = base.lastIndexOf('/');
+  if (slash >= 0) base = base.substring(slash + 1);
+  if (!base.startsWith("log-") || !base.endsWith(".txt")) return false;
+  unsigned num = 0;
+  if (sscanf(base.c_str(), "log-%4u.txt", &num) != 1) return false;
+  idx = num;
+  return true;
+}
+
+/// Максимальный номер файла журнала в каталоге /logs (0 — файлов нет).
+static uint32_t scanMaxLogFileIndex() {
+  uint32_t maxIdx = 0;
+  File root = SD.open(LOG_DIR_PATH);
+  if (!root) return 0;
+  File f = root.openNextFile();
+  while (f) {
+    if (!f.isDirectory()) {
+      uint32_t idx;
+      if (parseLogFileName(String(f.name()), idx) && idx > maxIdx) maxIdx = idx;
+    }
+    f.close();
+    f = root.openNextFile();
+  }
+  root.close();
+  return maxIdx;
+}
+
+/// Пишет заголовок файла журнала (дата создания или "unknown" без RTC).
+static void writeLogHeader(File& f, uint32_t idx) {
+  extern SystemFlags flags;
+  extern uint32_t getRtcNowCached();
+  char hdr[80];
+  int n;
+  uint32_t nowSec = flags.rtcInitialized ? getRtcNowCached() : 0;
+  if (nowSec != 0) {
+    DateTime now(nowSec);
+    n = snprintf(hdr, sizeof(hdr), "# created %02d.%02d.%04d %02d:%02d:%02d (file %04u)\n",
+                 now.day(), now.month(), now.year(), now.hour(), now.minute(), now.second(),
+                 (unsigned)idx);
+  } else {
+    n = snprintf(hdr, sizeof(hdr), "# created unknown (file %04u)\n", (unsigned)idx);
+  }
+  f.write((const uint8_t*)hdr, n);
+}
+
+/// Удаляет самые старые файлы журнала, оставляя последние LOG_FILE_MAX_FILES.
+/// Активный файл не удаляется никогда. Вызывается под SdLockGuard.
+static void pruneOldLogFiles() {
+  uint32_t idxs[64];
+  int cnt = 0;
+  File root = SD.open(LOG_DIR_PATH);
+  if (!root) return;
+  File f = root.openNextFile();
+  while (f) {
+    if (!f.isDirectory()) {
+      uint32_t idx;
+      if (parseLogFileName(String(f.name()), idx) && cnt < 64) idxs[cnt++] = idx;
+    }
+    f.close();
+    f = root.openNextFile();
+  }
+  root.close();
+  if (cnt <= (int)LOG_FILE_MAX_FILES) return;
+  // сортировка по возрастанию (простая вставками — файлов немного)
+  for (int i = 1; i < cnt; i++) {
+    uint32_t v = idxs[i];
+    int j = i - 1;
+    while (j >= 0 && idxs[j] > v) { idxs[j + 1] = idxs[j]; j--; }
+    idxs[j + 1] = v;
+  }
+  int toDelete = cnt - (int)LOG_FILE_MAX_FILES;
+  for (int i = 0; i < toDelete; i++) {
+    if (idxs[i] == s_activeLogIndex) continue;
+    String p = logFilePath(idxs[i]);
+    if (SD.remove(p)) Serial.printf("[EventLog] retention removed %s\n", p.c_str());
+  }
+}
+
+/// Согласует номер активного файла с NVS и каталогом и создаёт файл при
+/// необходимости. Вызывается под SdLockGuard. Возвращает true при успехе.
+static bool ensureActiveLogFile() {
+  if (!logsOnSD()) return false;
+  if (!SD.exists(LOG_DIR_PATH)) SD.mkdir(LOG_DIR_PATH);
+  if (s_activeLogIndex == 0) {
+    uint32_t scanned = scanMaxLogFileIndex();
+    uint32_t stored = 0;
+    extern bool prefsIsAvailable();
+    extern Preferences preferences;
+    if (prefsIsAvailable()) stored = preferences.getULong(PREF_KEY_LOG_FILE_INDEX, 0);
+    uint32_t idx = (scanned > stored) ? scanned : stored;
+    s_activeLogIndex = (idx == 0) ? 1 : idx;  // первый файл — 0001
+    if (prefsIsAvailable()) preferences.putULong(PREF_KEY_LOG_FILE_INDEX, s_activeLogIndex);
+  }
+  String path = logFilePath(s_activeLogIndex);
+  if (!SD.exists(path)) {
+    File f = SD.open(path, FILE_WRITE);
+    if (!f) return false;
+    writeLogHeader(f, s_activeLogIndex);
+    f.close();
+    Serial.printf("[EventLog] created %s\n", path.c_str());
+  }
+  return true;
+}
 
 // ============ ИНИЦИАЛИЗАЦИЯ ФАЙЛОВОЙ СИСТЕМЫ ============
 
@@ -118,6 +264,59 @@ static unsigned long sdLogLastFlushMs = 0;                   // время по�
 static int sdLogWriteErrors = 0;                             // счётчик ошибок подряд
 static const int SD_LOG_MAX_ERRORS = 3;                      // после — отключаем SD
 
+/// Принудительная ротация журнала: текущий активный файл становится архивом,
+/// создаётся новый с инкрементированным номером. Возвращает true при успехе.
+bool rotateEventLogFile() {
+  SdLockGuard _sd;
+  extern bool sdPresent;
+  if (!sdPresent) return false;
+  if (!ensureActiveLogFile()) return false;
+  uint32_t next = s_activeLogIndex + 1;
+  File nf = SD.open(logFilePath(next), FILE_WRITE);
+  if (!nf) {
+    Serial.printf("[EventLog] rotate failed: cannot create %s\n", logFilePath(next).c_str());
+    return false;
+  }
+  writeLogHeader(nf, next);
+  nf.close();
+  s_activeLogIndex = next;
+  extern bool prefsIsAvailable();
+  extern Preferences preferences;
+  if (prefsIsAvailable()) preferences.putULong(PREF_KEY_LOG_FILE_INDEX, next);
+  pruneOldLogFiles();
+  Serial.printf("[EventLog] rotated -> %s\n", logFilePath(next).c_str());
+  return true;
+}
+
+/// Авто-ротация при превышении размера активного файла. Вызывается под
+/// SdLockGuard (ротация берёт тот же рекурсивный мьютекс).
+static void rotateLogFileIfNeeded() {
+  if (!logsOnSD() || s_activeLogIndex == 0) return;
+  File f = SD.open(logFilePath(s_activeLogIndex), "r");
+  if (!f) return;
+  size_t sz = f.size();
+  f.close();
+  if (sz < LOG_FILE_ROTATE_BYTES) return;
+  rotateEventLogFile();
+}
+
+/// Инициализация подсистемы журнала: создаёт мьютекс ОЗУ-буфера и согласует
+/// номер активного файла с NVS/каталогом. Вызывать из setup() после initSD()
+/// и перед loadEventLogs().
+void initEventLogging() {
+  logMuxEnsure();
+  SdLockGuard _sd;
+  if (logsOnSD()) ensureActiveLogFile();
+}
+
+/// Путь к активному файлу журнала (пустая строка, если журнал на SD недоступен).
+String getActiveLogFilePath() {
+  if (!logsOnSD()) return String();
+  SdLockGuard _sd;
+  if (s_activeLogIndex == 0 && !ensureActiveLogFile()) return String();
+  return logFilePath(s_activeLogIndex);
+}
+
 /// Сброс буфера на SD. force=true — писать немедленно, иначе только при
 /// переполнении буфера или истечении интервала. Безопасен при повторном
 /// захвате SD-мьютекса (рекурсивный).
@@ -131,8 +330,16 @@ void flushEventLogsToSD(bool force) {
   extern bool sdPresent;
   if (!sdPresent) { sdLogBuffer = ""; return; }
 
+  // Гарантируем наличие активного файла журнала (числовая схема имён).
+  if (!ensureActiveLogFile()) {
+    sdLogWriteErrors++;
+    Serial.printf("[ERROR] Failed to ensure active log file (err %d)\n", sdLogWriteErrors);
+    if (sdLogWriteErrors >= SD_LOG_MAX_ERRORS) { sdPresent = false; sdLogBuffer = ""; }
+    return;
+  }
+
   bool ok = false;
-  File f = SD.open("/events.log", FILE_APPEND);
+  File f = SD.open(logFilePath(s_activeLogIndex), FILE_APPEND);
   if (f) {
     size_t n = f.write((const uint8_t*)sdLogBuffer.c_str(), sdLogBuffer.length());
     f.close();
@@ -151,6 +358,8 @@ void flushEventLogsToSD(bool force) {
     sdLogBuffer = "";
     sdLogWriteErrors = 0;
     sdLogLastFlushMs = millis();
+    // Авто-ротация при превышении размера активного файла.
+    rotateLogFileIfNeeded();
   } else if (sdLogWriteErrors >= SD_LOG_MAX_ERRORS) {
     sdPresent = false;
     sdLogBuffer = "";
@@ -199,7 +408,8 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
     now = DateTime(1970, 1, 1, 0, 0, 0);
   }
   
-  // Сохраняем в ОЗУ буфер (циклический)
+  // Сохраняем в ОЗУ буфер (циклический) под мьютексом: saveEventLog может
+  // вызываться из главного цикла, AsyncTCP (web) и MQTT-callback одновременно.
   EventLog entry;
   entry.day = now.day();
   entry.month = now.month();
@@ -210,10 +420,14 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
   entry.eventParam = param;
   entry.level = level;
   entry.additionalInfo = additionalInfo; // treat as source or extra
-  eventLogs[eventLogIndex] = entry;
-  int savedIndex = eventLogIndex;
-  eventLogIndex = (eventLogIndex + 1) % EVENT_LOG_BUFFER_SIZE;
-  s_logVersion++;  // сигнал WS-клиентам о новом событии
+  int savedIndex = 0;
+  {
+    LogLockGuard _ll;
+    savedIndex = eventLogIndex;
+    eventLogs[eventLogIndex] = entry;
+    eventLogIndex = (eventLogIndex + 1) % EVENT_LOG_BUFFER_SIZE;
+    s_logVersion++;  // сигнал WS-клиентам о новом событии
+  }
 
   // Debug: log to Serial that we saved to RAM
   Serial.printf("[EventLog] saved to RAM idx=%d type=%d level=%d param=%u src=%u\n", savedIndex, eventType, level, (unsigned int)param, additionalInfo);
@@ -283,33 +497,20 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
       }
       repeatCount = 0;
     }
-    // produce a descriptive string for the event
-    char desc[80];
-    getEventTypeLong(level, eventType, param, desc, sizeof(desc));
-
-    // write a human-readable line including the description
+    // Формируем человекочитаемую строку (секунды + описание + источник).
     char buf[EVENT_LOG_LINE_LEN];
-    int len = snprintf(buf, sizeof(buf), "%02d.%02d.%04d %02d:%02d:%02d - type:%02d param:%u lvl:%d - %s",
-                       entry.day, entry.month, entry.year,
-                       entry.hour, entry.minute, now.second(),
-                       entry.eventType, entry.eventParam, (int)entry.level,
-                       desc);
-    // append source if we've encoded one in additionalInfo
-    if (additionalInfo != SRC_NONE && additionalInfo <= SRC_SYSTEM) {
-      const char* srcStr = getLogSourceString((LogSource)additionalInfo);
-      len += snprintf(buf + len, sizeof(buf) - len, " %s", srcStr);
-    }
-    // finish line break
-    if (len < (int)sizeof(buf) - 1) {
-      buf[len++] = '\n';
-      buf[len] = '\0';
-    }
+    int len = formatLogLine(entry, now.second(), buf, sizeof(buf));
     bool written = false;
     if (logsOnSD()) {
       // Батчевая запись: строка копится в ОЗУ и сбрасывается пакетом.
       // Периодический сброс по таймауту выполняет flushEventLogsToSD() из loop().
       sdLogBuffer.concat(buf, len);
-      if (sdLogBuffer.length() >= SD_LOG_FLUSH_BYTES) {
+      // Критичные события (ошибки/авария/смена состояния) сбрасываем немедленно,
+      // чтобы минимизировать окно потери при пропаже питания.
+      bool critical = (level == LOG_ERROR) ||
+                      (eventType == EVENT_EMERGENCY) ||
+                      (eventType == EVENT_SYSTEM_STATE_CHANGE);
+      if (critical || sdLogBuffer.length() >= SD_LOG_FLUSH_BYTES) {
         flushEventLogsToSD(true);   // рекурсивный SD-мьютекс — безопасно
       }
       written = true;
@@ -372,33 +573,101 @@ static bool parseLogLine(const String &line, EventLog &out) {
     out.eventType = (uint8_t)type;
     out.eventParam = (uint16_t)param;
     out.level = (LogLevel)lvl;
+    // Восстанавливаем источник (additionalInfo) из текстового тега в конце строки.
+    out.additionalInfo = SRC_NONE;
+    if (line.indexOf("[web]") >= 0) out.additionalInfo = SRC_WEB;
+    else if (line.indexOf("[mqtt]") >= 0) out.additionalInfo = SRC_MQTT;
+    else if (line.indexOf("[button]") >= 0) out.additionalInfo = SRC_BUTTON;
+    else if (line.indexOf("[system]") >= 0) out.additionalInfo = SRC_SYSTEM;
     return true;
 }
 
+/// Формирует строку журнала единого формата:
+/// "DD.MM.YYYY HH:MM:SS - type:NN param:PP lvl:L - <описание> [источник]\n".
+/// seconds передаётся отдельно (в структуре EventLog секунд нет).
+static int formatLogLine(const EventLog& e, int seconds, char* buf, size_t n) {
+    if (!buf || n == 0) return 0;
+    char desc[80];
+    getEventTypeLong(e.level, e.eventType, e.eventParam, desc, sizeof(desc));
+    int len = snprintf(buf, n, "%02d.%02d.%04d %02d:%02d:%02d - type:%02d param:%u lvl:%d - %s",
+                       e.day, e.month, e.year, e.hour, e.minute, seconds,
+                       e.eventType, e.eventParam, (int)e.level, desc);
+    if (len < 0) return 0;
+    if (e.additionalInfo != SRC_NONE && e.additionalInfo <= SRC_SYSTEM && len < (int)n) {
+        len += snprintf(buf + len, n - len, " %s",
+                        getLogSourceString((LogSource)e.additionalInfo));
+    }
+    if (len < (int)n - 1) {
+        buf[len++] = '\n';
+        buf[len] = '\0';
+    } else {
+        buf[n - 1] = '\0';
+    }
+    return len;
+}
+
+/// Однократная миграция старого журнала /events.log в новую числовую схему.
+static void migrateLegacyLogFile() {
+  if (!SD.exists("/events.log")) return;
+  if (!SD.exists(LOG_DIR_PATH)) SD.mkdir(LOG_DIR_PATH);
+  // Не перезаписываем уже существующий первый файл новой схемы.
+  if (SD.exists("/logs/log-0001.txt")) {
+    SD.remove("/events.log");
+    return;
+  }
+  File src = SD.open("/events.log", FILE_READ);
+  if (!src) return;
+  File dst = SD.open("/logs/log-0001.txt", FILE_WRITE);
+  if (dst) {
+    writeLogHeader(dst, 1);
+    uint8_t b[128];
+    size_t n;
+    while ((n = src.read(b, sizeof(b))) > 0) dst.write(b, n);
+    dst.close();
+    Serial.println("[EventLog] migrated /events.log -> /logs/log-0001.txt");
+  }
+  src.close();
+  SD.remove("/events.log");
+}
+
+/// Загружает последние EVENT_LOG_BUFFER_SIZE событий активного файла в ОЗУ-буфер.
 void loadEventLogs() {
   SdLockGuard _sd;
   extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
   extern uint8_t eventLogIndex;
-  
-  File f;
-  if (logsOnSD()) {
-    f = SD.open("/events.log", "r");
-  } else {
-// removed SPIFFS-specific code
-  }
+
+  if (!logsOnSD()) return;
+  migrateLegacyLogFile();
+  if (!ensureActiveLogFile()) return;
+
+  File f = SD.open(logFilePath(s_activeLogIndex), "r");
   if (!f) return;
 
-  int index = 0;
-  while (f.available() && index < 200) {
+  // Читаем файл целиком, удерживая в кольце только последние N строк.
+  static EventLog tail[EVENT_LOG_BUFFER_SIZE];
+  int count = 0;
+  while (f.available()) {
     String line = f.readStringUntil('\n');
     if (line.length() == 0) continue;
     EventLog ev;
     if (parseLogLine(line, ev)) {
-      eventLogs[index++] = ev;
+      tail[count % EVENT_LOG_BUFFER_SIZE] = ev;
+      count++;
     }
+    WDT_RESET();
   }
-  eventLogIndex = index % EVENT_LOG_BUFFER_SIZE;
   f.close();
+
+  int n = (count < EVENT_LOG_BUFFER_SIZE) ? count : EVENT_LOG_BUFFER_SIZE;
+  int start = (count > EVENT_LOG_BUFFER_SIZE) ? (count % EVENT_LOG_BUFFER_SIZE) : 0;
+  {
+    LogLockGuard _ll;
+    memset(eventLogs, 0, sizeof(eventLogs));
+    for (int i = 0; i < n; i++) {
+      eventLogs[i] = tail[(start + i) % EVENT_LOG_BUFFER_SIZE];
+    }
+    eventLogIndex = n % EVENT_LOG_BUFFER_SIZE;
+  }
 }
 
 // NOTE: after moving logs to SD we no longer need a generic SPIFFS->SD
@@ -413,92 +682,22 @@ static bool copyFileToSD(const char* spiffsPath, const char* sdPath) {
   return false;
 }
 
-/// Экспортирует активный журнал с SD в архив /logs/ и очищает /events.log.
+/// Экспорт журнала: принудительная ротация. Текущий активный файл остаётся
+/// архивом, создаётся новый файл с инкрементированным номером.
 bool exportLogsToSD() {
   SdLockGuard _sd;
-  // Robustly archive the current text log to a dated file on SD card
   WDT_RESET();
   extern bool sdPresent;
   if (!sdPresent) {
     Serial.println("[SD] exportLogsToSD: sdPresent false");
     return false;
   }
-  extern RTC_DS3231 rtc;
-  DateTime now = rtc.now();
-  char archiveName[80];
-  // place archives under /logs directory with unique name (date + time)
-  snprintf(archiveName, sizeof(archiveName), "/logs/events-%04d%02d%02d-%02d%02d%02d.log",
-           now.year(), now.month(), now.day(), now.hour(), now.minute(), now.second());
-
-  if (logsOnSD()) {
-    // сначала сбрасываем буферизованные строки, чтобы архив был полным
-    flushEventLogsToSD(true);
-
-    // ensure archive directory exists
-    if (!SD.exists("/logs")) {
-      SD.mkdir("/logs");
-    }
-
-    // не перезаписываем существующий архив — подбираем уникальное имя
-    if (SD.exists(archiveName)) {
-      for (int suffix = 1; suffix < 1000 && SD.exists(archiveName); ++suffix) {
-        snprintf(archiveName, sizeof(archiveName),
-                 "/logs/events-%04d%02d%02d-%02d%02d%02d-%d.log",
-                 now.year(), now.month(), now.day(),
-                 now.hour(), now.minute(), now.second(), suffix);
-      }
-    }
-
-    // open source log; if missing, just recreate an empty one and succeed
-    File src = SD.open("/events.log", FILE_READ);
-    if (!src) {
-      File f = SD.open("/events.log", FILE_WRITE);
-      if (f) f.close();
-      return true;
-    }
-
-    // Проверка свободного места: не начинаем копирование при нехватке места
-    {
-      uint32_t freeBytes = getSdFreeBytes();
-      size_t needed = src.size();
-      if (freeBytes != 0 && freeBytes < needed + 4096) {
-        Serial.printf("[SD] exportLogsToSD: not enough space (free=%u, need=%u)\n",
-                      (unsigned)freeBytes, (unsigned)needed);
-        src.close();
-        return false;
-      }
-    }
-
-    File dst = SD.open(archiveName, FILE_WRITE);
-    if (!dst) {
-      src.close();
-      return false;
-    }
-
-    // copy in small chunks to avoid large RAM usage
-    uint8_t buf[64];
-    size_t n;
-    while ((n = src.read(buf, sizeof(buf))) > 0) {
-      if (dst.write(buf, n) != n) {
-        src.close();
-        dst.close();
-        return false;
-      }
-    }
-    src.close();
-    dst.close();
-
-    // clear the live log by recreating it empty
-    File f = SD.open("/events.log", FILE_WRITE);
-    if (f) f.close();
-    sdLogBuffer = "";   // буфер уже сброшен, файл пересоздан пустым
-
-    Serial.printf("[SD] exportLogsToSD -> ok, target=%s\n", archiveName);
-    return true;
-  } else {
-    // no SPIFFS support; nothing to do
-    return false;
-  }
+  if (!logsOnSD()) return false;
+  // Сначала сбрасываем буферизованные строки, чтобы активный файл был полным.
+  flushEventLogsToSD(true);
+  bool ok = rotateEventLogFile();
+  Serial.printf("[SD] exportLogsToSD -> %s\n", ok ? "rotated" : "failed");
+  return ok;
 }
 
 /// Загружает статистику WDT из хранилища (SD)
@@ -521,86 +720,118 @@ void loadWDTStats() {
 
 // ============ УПРАВЛЕНИЕ ЛОГАМИ ============
 
-/// Удаляет все события из журнала
+/// Удаляет все события из журнала (ОЗУ + все файлы log-NNNN.txt на SD).
 void clearEventLogs() {
   SdLockGuard _sd;
   extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
   extern uint8_t eventLogIndex;
-  
-  memset(eventLogs, 0, sizeof(eventLogs));
-  eventLogIndex = 0;
-  
+  {
+    LogLockGuard _ll;
+    memset(eventLogs, 0, sizeof(eventLogs));
+    eventLogIndex = 0;
+  }
+
   if (logsOnSD()) {
-    SD.remove("/events.log");
-    File f = SD.open("/events.log", "w");
-    if (f) f.close();
-    sdLogBuffer = "";   // сбрасываем буфер, файл пересоздан пустым
+    // Собираем номера файлов, затем удаляем (нельзя удалять во время обхода).
+    uint32_t idxs[64];
+    int cnt = 0;
+    File root = SD.open(LOG_DIR_PATH);
+    if (root) {
+      File f = root.openNextFile();
+      while (f) {
+        if (!f.isDirectory()) {
+          uint32_t idx;
+          if (parseLogFileName(String(f.name()), idx) && cnt < 64) idxs[cnt++] = idx;
+        }
+        f.close();
+        f = root.openNextFile();
+      }
+      root.close();
+    }
+    for (int i = 0; i < cnt; i++) SD.remove(logFilePath(idxs[i]));
+    SD.remove("/events.log");   // legacy-файл старой схемы
+    s_activeLogIndex = 0;
+    extern bool prefsIsAvailable();
+    extern Preferences preferences;
+    if (prefsIsAvailable()) preferences.putULong(PREF_KEY_LOG_FILE_INDEX, 0);
+    sdLogBuffer = "";
   }
 }
 
-/// Удаляет старые события (старше N дней)
+/// Удаляет старые события (старше maxAgeSeconds) из ОЗУ и активного файла.
+/// Файл фильтруется ПОСТРОЧНО во временный файл и заменяется — история,
+/// не поместившаяся в ОЗУ-буфер, НЕ теряется (устранён главный риск потери).
 void deleteOldEventLogs(uint32_t maxAgeSeconds) {
   SdLockGuard _sd;
   extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
   extern uint8_t eventLogIndex;
-  extern RTC_DS3231 rtc;
+  extern SystemFlags flags;
+  extern uint32_t getRtcNowCached();
+  uint32_t nowSec = flags.rtcInitialized ? getRtcNowCached() : 0;
 
-  DateTime now = rtc.now();
-
-  EventLog filtered[EVENT_LOG_BUFFER_SIZE];
-  int newCount = 0;
-
-  for (int i = 0; i < EVENT_LOG_BUFFER_SIZE; i++) {
-    if (eventLogs[i].eventType == 0) continue;
-
-    DateTime eventTime(eventLogs[i].year,
-                       eventLogs[i].month,
-                       eventLogs[i].day,
-                       eventLogs[i].hour,
-                       eventLogs[i].minute,
-                       0);
-
-    uint32_t age = 0;
-    if (now.unixtime() >= eventTime.unixtime()) {
-      age = now.unixtime() - eventTime.unixtime();
-    }
-
-    if (age <= maxAgeSeconds) {
-      if (newCount < EVENT_LOG_BUFFER_SIZE) {
+  // 1) Фильтруем ОЗУ-буфер (для консистентности живого просмотра).
+  {
+    LogLockGuard _ll;
+    EventLog filtered[EVENT_LOG_BUFFER_SIZE];
+    int newCount = 0;
+    for (int i = 0; i < EVENT_LOG_BUFFER_SIZE; i++) {
+      if (eventLogs[i].eventType == 0) continue;
+      DateTime eventTime(eventLogs[i].year, eventLogs[i].month, eventLogs[i].day,
+                         eventLogs[i].hour, eventLogs[i].minute, 0);
+      uint32_t age = (nowSec >= eventTime.unixtime()) ? (nowSec - eventTime.unixtime()) : 0;
+      if (age <= maxAgeSeconds && newCount < EVENT_LOG_BUFFER_SIZE) {
         filtered[newCount++] = eventLogs[i];
       }
     }
+    memset(eventLogs, 0, sizeof(eventLogs));
+    for (int i = 0; i < newCount; i++) eventLogs[i] = filtered[i];
+    eventLogIndex = newCount % EVENT_LOG_BUFFER_SIZE;
   }
 
-  memset(eventLogs, 0, sizeof(eventLogs));
-  for (int i = 0; i < newCount; i++) {
-    eventLogs[i] = filtered[i];
-  }
-  eventLogIndex = newCount % EVENT_LOG_BUFFER_SIZE;
-
-  // rewrite persistent log in text format on appropriate medium
-  if (logsOnSD()) {
-    SD.remove("/events.log");
-    File f = SD.open("/events.log", "w");
-    if (f) {
-      for (int i = 0; i < newCount; i++) {
-        EventLog &e = eventLogs[i];
-        char buf[128];
-        int len = snprintf(buf, sizeof(buf), "%02d.%02d.%04d %02d:%02d - type:%02d param:%u lvl:%d\n",
-                           e.day, e.month, e.year, e.hour, e.minute,
-                           e.eventType, e.eventParam, (int)e.level);
-        f.write((uint8_t*)buf, len);
+  // 2) Фильтруем активный файл построчно (без перезаписи из ОЗУ-буфера).
+  if (logsOnSD() && ensureActiveLogFile()) {
+    String path = logFilePath(s_activeLogIndex);
+    File src = SD.open(path, FILE_READ);
+    if (src) {
+      String tmpPath = "/logs/log-tmp.txt";
+      SD.remove(tmpPath);
+      File dst = SD.open(tmpPath, FILE_WRITE);
+      bool ok = false;
+      if (dst) {
+        writeLogHeader(dst, s_activeLogIndex);
+        while (src.available()) {
+          String line = src.readStringUntil('\n');
+          if (line.length() == 0) continue;
+          EventLog ev;
+          if (parseLogLine(line, ev)) {
+            DateTime et(ev.year, ev.month, ev.day, ev.hour, ev.minute, 0);
+            uint32_t age = (nowSec >= et.unixtime()) ? (nowSec - et.unixtime()) : 0;
+            if (age <= maxAgeSeconds) {
+              dst.print(line);
+              dst.print('\n');
+            }
+          }
+          // Непарсируемые строки (заголовки) отбрасываем.
+          WDT_RESET();
+        }
+        dst.close();
+        ok = true;
       }
-      f.close();
+      src.close();
+      if (ok) {
+        SD.remove(path);
+        SD.rename(tmpPath, path);
+      } else {
+        SD.remove(tmpPath);
+      }
     }
-    sdLogBuffer = "";   // файл перезаписан из ОЗУ-буфера
   }
 }
 
 /// Получает количество событий в журнале
 int getEventLogCount() {
   extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
-  
+  LogLockGuard _ll;
   int count = 0;
   for (int i = 0; i < EVENT_LOG_BUFFER_SIZE; i++) {
     if (eventLogs[i].eventType != 0) {
@@ -652,32 +883,18 @@ static void pruneArchiveDir(const char* dir, uint32_t maxAgeSeconds) {
 }
 
 /// Приводит RAM и файлы в соответствие, удаляя события старше указанного возраста.
-/// Архивные файлы на SD также очищаются.
+/// Активный файл фильтруется построчно (без перезаписи из ОЗУ-буфера), legacy-
+/// архивы и избыточные файлы журнала удаляются.
 void pruneEventLogs(uint32_t maxAgeSeconds) {
   SdLockGuard _sd;
-  // сначала RAM
+  // deleteOldEventLogs фильтрует ОЗУ и активный файл (берёт тот же мьютекс).
   deleteOldEventLogs(maxAgeSeconds);
-  int total = getEventLogCount();
-
   if (logsOnSD()) {
-    SD.remove("/events.log");
-    File f = SD.open("/events.log", "w");
-    if (f) {
-      for (int i = 0; i < total; i++) {
-        EventLog *e = getEventByIndexSimple(i);
-        if (!e) continue;
-        char buf[128];
-        int len = snprintf(buf, sizeof(buf), "%02d.%02d.%04d %02d:%02d - type:%02d param:%u lvl:%d\n",
-                           e->day, e->month, e->year, e->hour, e->minute,
-                           e->eventType, e->eventParam, (int)e->level);
-        f.write((uint8_t*)buf, len);
-      }
-      f.close();
-    }
-    sdLogBuffer = "";   // файл перезаписан из ОЗУ-буфера
-    // prune archives in both root and /logs (names: events-YYYYMMDD[-HHMMSS].log)
+    // legacy-архивы events-YYYYMMDD*.log
     pruneArchiveDir("/", maxAgeSeconds);
     pruneArchiveDir("/logs", maxAgeSeconds);
+    // ретеншн по количеству для новых файлов log-NNNN.txt
+    pruneOldLogFiles();
   }
 }
 
@@ -686,6 +903,7 @@ void pruneEventLogs(uint32_t maxAgeSeconds) {
 String exportEventsAsText() {
   extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
   extern uint8_t eventLogIndex; // next write position
+  LogLockGuard _ll;
   int total = getEventLogCount();
   
   // Pre-allocate to avoid heap fragmentation from repeated +=
@@ -733,6 +951,7 @@ String exportEventsAsText() {
 void streamEventsAsText(Print& output) {
   extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
   extern uint8_t eventLogIndex;
+  LogLockGuard _ll;
   int total = getEventLogCount();
 
   int start = (total < EVENT_LOG_BUFFER_SIZE) ? 0 : eventLogIndex;
@@ -781,6 +1000,7 @@ void EventLogTextStreamer::initIfNeeded() {
 
 size_t EventLogTextStreamer::fill(uint8_t* buffer, size_t maxLen) {
   extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
+  LogLockGuard _ll;
   initIfNeeded();
 
   size_t written = 0;
@@ -847,6 +1067,7 @@ EventLog* getEventByIndexSimple(int index) {
   extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
   extern uint8_t eventLogIndex; // next write position
 
+  LogLockGuard _ll;
   int total = getEventLogCount();
   if (index < 0 || index >= total) return NULL;
 
@@ -875,6 +1096,7 @@ int filterEventsByCode(uint16_t eventCode, int* outIndices, int maxCount) {
   extern int filteredEventCount;
   extern int filteredEventIndices[EVENT_LOG_BUFFER_SIZE];
   
+  LogLockGuard _ll;
   filteredEventCount = 0;
   
   for (int i = 0; i < EVENT_LOG_BUFFER_SIZE && filteredEventCount < maxCount; i++) {

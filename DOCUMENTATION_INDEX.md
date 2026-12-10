@@ -34,6 +34,7 @@
 - **[docs/SD_INTEGRATION.md](docs/SD_INTEGRATION.md)** — интеграция SD-карты
 - **[docs/FLASHING_RU.md](docs/FLASHING_RU.md)** — прошивка устройства (firmware + LittleFS): последовательность
 - **[docs/NOTIFICATIONS_SETUP_RU.md](docs/NOTIFICATIONS_SETUP_RU.md)** — настройка уведомлений (Telegram / MAX / SMS)
+- **[docs/LOG_AND_NOTIFICATION_MESSAGES_RU.md](docs/LOG_AND_NOTIFICATION_MESSAGES_RU.md)** — справочник всех сообщений журнала (web/Android) и уведомлений
 - **[docs/PRODUCTION_RELEASE_CHECKLIST.md](docs/PRODUCTION_RELEASE_CHECKLIST.md)** — pre-release чек-лист
 - **docs/schematics/** — электрические схемы и распиновка
 - **docs/app/index.html** — документация как отдельное mini-app
@@ -97,6 +98,7 @@
 - **Развернуть на VPS** → [plans/DEPLOY_INSTRUCTIONS.md](plans/DEPLOY_INSTRUCTIONS.md)
 - **Архитектура** → [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **Настройка уведомлений** → [docs/NOTIFICATIONS_SETUP_RU.md](docs/NOTIFICATIONS_SETUP_RU.md)
+- **Справочник сообщений журнала и уведомлений** → [docs/LOG_AND_NOTIFICATION_MESSAGES_RU.md](docs/LOG_AND_NOTIFICATION_MESSAGES_RU.md)
 - **Проблемы с WiFi** → [plans/wifi_troubleshooting_guide.md](plans/wifi_troubleshooting_guide.md)
 
 ---

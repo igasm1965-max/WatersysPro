@@ -312,6 +312,8 @@ void migrateUiToSd() {
 /// Мягкий сброс без сохранения (вызывается из меню)
 void softReset() {
   Serial.println("[INFO] Soft reset requested");
+  // Сбрасываем буферизованные события журнала, чтобы не потерять их при рестарте.
+  flushEventLogsToSD(true);
   esp_restart();
 }
 

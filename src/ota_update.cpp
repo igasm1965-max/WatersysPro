@@ -110,6 +110,8 @@ bool otaFinish() {
   }
   Serial.printf("[OTA] success: %u bytes written\n", (unsigned)sWritten);
   saveEventLog(LOG_INFO, EVENT_FIRMWARE_UPDATE_SUCCESS, 0);
+  // Немедленно фиксируем событие на SD — далее будет перезагрузка.
+  flushEventLogsToSD(true);
   // Ответ HTTP должен успеть уйти клиенту — перезагружаемся чуть позже.
   sPendingReboot = true;
   sRebootAt = millis() + 1500;
@@ -189,6 +191,7 @@ void otaLoop() {
   if (sPendingReboot && (long)(millis() - sRebootAt) >= 0) {
     sPendingReboot = false;
     Serial.println("[OTA] Rebooting into new firmware...");
+    flushEventLogsToSD(true);   // не теряем буферизованные события при рестарте
     delay(100);
     ESP.restart();
   }
