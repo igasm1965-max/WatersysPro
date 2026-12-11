@@ -95,6 +95,7 @@ void loadAllSettings() {
   extern byte scheduleEnd[3];
   extern byte nightModeStart[2];
   extern byte nightModeEnd[2];
+  extern SystemFlags flags;
   extern struct TankParams tank1, tank2;
   
   Serial.println("[PREFS] Loading all settings from NVS...");
@@ -151,6 +152,15 @@ void loadAllSettings() {
   Serial.printf("[PREFS] Night mode: %02u:%02u - %02u:%02u\n",
                 nightModeStart[0], nightModeStart[1],
                 nightModeEnd[0], nightModeEnd[1]);
+
+  // ============ ФЛАГИ ВКЛЮЧЕНИЯ РАСПИСАНИЯ / НОЧНОГО РЕЖИМА ============
+  // Раньше они не сохранялись и не загружались: после перезагрузки всегда
+  // принимали значение по умолчанию (выключено), хотя пользователь их включал.
+  flags.scheduleEnabled = preferences.getUChar(PREF_KEY_SCHEDULE_EN, 0) ? 1 : 0;
+  flags.nightModeEnabled = preferences.getUChar(PREF_KEY_NIGHT_EN, 0) ? 1 : 0;
+
+  Serial.printf("[PREFS] Schedule enabled=%u, night mode enabled=%u\n",
+                (unsigned)flags.scheduleEnabled, (unsigned)flags.nightModeEnabled);
   
   // ============ ПАРАМЕТРЫ БАКОВ ============
   tank1.minLevel = preferences.getUChar("tank1_min", 10);
@@ -353,26 +363,33 @@ void saveScheduleSettings() {
   extern Preferences preferences;
   extern byte scheduleStart[3], scheduleEnd[3];
   extern byte nightModeStart[2], nightModeEnd[2];
-  
+  extern SystemFlags flags;
+
   preferences.putUChar("sch_start_h", scheduleStart[0]);
   preferences.putUChar("sch_start_m", scheduleStart[1]);
   preferences.putUChar("sch_start_s", scheduleStart[2]);
-  
+
   preferences.putUChar("sch_end_h", scheduleEnd[0]);
   preferences.putUChar("sch_end_m", scheduleEnd[1]);
   preferences.putUChar("sch_end_s", scheduleEnd[2]);
-  
+
   preferences.putUChar("night_start_h", nightModeStart[0]);
   preferences.putUChar("night_start_m", nightModeStart[1]);
-  
+
   preferences.putUChar("night_end_h", nightModeEnd[0]);
   preferences.putUChar("night_end_m", nightModeEnd[1]);
-  
-  Serial.printf("[PREFS] Schedule saved: %02u:%02u:%02u - %02u:%02u:%02u | Night: %02u:%02u - %02u:%02u\n",
+
+  // Флаги включения — без них после перезагрузки расписание/ночь сбрасывались
+  // в «выключено» (значение по умолчанию битового поля).
+  preferences.putUChar(PREF_KEY_SCHEDULE_EN, flags.scheduleEnabled ? 1 : 0);
+  preferences.putUChar(PREF_KEY_NIGHT_EN, flags.nightModeEnabled ? 1 : 0);
+
+  Serial.printf("[PREFS] Schedule saved: %02u:%02u:%02u - %02u:%02u:%02u | Night: %02u:%02u - %02u:%02u | en=%u/%u\n",
                 scheduleStart[0], scheduleStart[1], scheduleStart[2],
                 scheduleEnd[0], scheduleEnd[1], scheduleEnd[2],
                 nightModeStart[0], nightModeStart[1],
-                nightModeEnd[0], nightModeEnd[1]);
+                nightModeEnd[0], nightModeEnd[1],
+                (unsigned)flags.scheduleEnabled, (unsigned)flags.nightModeEnabled);
 }
 
 // ============ СОХРАНЕНИЕ СОСТОЯНИЯ РАБОТЫ ============
@@ -606,6 +623,9 @@ void resetAllSettings() {
   // Перезагружаем все параметры (они используют значения по умолчанию при отсутствии ключей)
   loadAllSettings();
   loadSafetySettings();
+  // Восстанавливаем часовой пояс (иначе после сброса он терялся: loadSafetySettings
+  // читает его из PREF_KEY_TIMEZONE, а ключ только что очищен).
+  loadTimeZoneSetting();
   
   // Сохраняем значения по умолчанию в Preferences
   saveTimerSettings();

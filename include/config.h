@@ -96,6 +96,8 @@ using SafeLCD = LiquidCrystal_I2C;
 // ============ PREFERENCES KEYS ============
 #define PREF_KEY_LANG_EN "lang_en"  ///< bool: true=English output, false=Русский
 #define PREF_KEY_TIMEZONE "timezone"  ///< int8: часовой пояс в часах от UTC
+#define PREF_KEY_SCHEDULE_EN "sch_en"   ///< u8: расписание включено (flags.scheduleEnabled)
+#define PREF_KEY_NIGHT_EN "night_en"    ///< u8: ночной режим включён (flags.nightModeEnabled)
 
 // ============ RUNTIME STATE CHECKPOINT (power-loss recovery) ============
 // Чекпоинт незавершённого цикла обработки воды. Пишется синхронно при каждом

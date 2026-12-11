@@ -1,5 +1,15 @@
 # История изменений
 
+## [1.6.2] - 2026-12-11
+
+### Исправлено (часовой пояс «сбивал» время)
+- **Единый ключ NVS для часового пояса.** Чтение в инженерном меню ([`loadSafetySettings()`](src/engineer_menu.cpp:1481)) использовало ключ `"sf_tz"`, которого никто не пишет, тогда как запись шла в `PREF_KEY_TIMEZONE` (`"timezone"`). Из-за этого `timeZoneOffset` всегда грузился как 0, а [`reconcileWorkTimersWithSafety()`](src/engineer_menu.cpp:1425) → `saveSafetySettings()` мог перезаписать сохранённый пояс нулём — после следующего NTP-синка RTC выставлялся уже в UTC и время «уезжало» на величину пояса. Теперь и чтение, и запись используют `PREF_KEY_TIMEZONE`.
+- **Восстановление пояса при сбросе настроек.** [`resetAllSettings()`](src/preferences.cpp:599) теперь вызывает [`loadTimeZoneSetting()`](src/preferences.cpp:831), чтобы сброс не терял часовой пояс.
+- **Убрано двойное применение смещения ко времени событий.** RTC хранит локальное время ([`ntpSyncLoop()`](src/timers.cpp:311)), а [`getEventTimeWithTimezone()`](src/encoder.cpp:210) добавлял смещение ещё раз — время в журнале «уезжало» на величину пояса. Функция переименована в [`getEventTime()`](src/encoder.cpp:210) и больше не применяет смещение.
+
+### Исправлено (расписание и ночной режим сбрасывались после перезагрузки)
+- **Флаги включения теперь сохраняются.** [`saveScheduleSettings()`](src/preferences.cpp:351) сохраняла только времена, а `flags.scheduleEnabled` / `flags.nightModeEnabled` — нет; [`loadAllSettings()`](src/preferences.cpp:84) их тоже не грузила. После перезагрузки они принимали значение по умолчанию (выключено), хотя пользователь их включал. Добавлены ключи [`PREF_KEY_SCHEDULE_EN`](include/config.h:99) (`"sch_en"`) и [`PREF_KEY_NIGHT_EN`](include/config.h:100) (`"night_en"`), а также их сохранение в [`saveScheduleSettings()`](src/preferences.cpp:351) и загрузка в [`loadAllSettings()`](src/preferences.cpp:84).
+
 ## [1.6.1] - 2026-12-11
 
 ### Исправлено (авария по таймауту, неустранимая дистанционно)

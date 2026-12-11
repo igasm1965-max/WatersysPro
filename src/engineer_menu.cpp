@@ -1478,7 +1478,12 @@ void loadSafetySettings() {
   safetySettings.sensorPollPeriod = pollRaw;
   
   // ============ ВРЕМЕННАЯ ЗОНА ============
-  safetySettings.timeZoneOffset = preferences.getChar("sf_tz", 0);  // Default: UTC
+  // Единый ключ PREF_KEY_TIMEZONE ("timezone"): и запись (saveSafetySettings/
+  // editTimeZone/saveTimeZoneSetting), и чтение должны использовать его.
+  // Раньше здесь читался "sf_tz", которого никто не пишет: пояс всегда
+  // обнулялся, а reconcileWorkTimersWithSafety() -> saveSafetySettings()
+  // затем перезаписывал "timezone" нулём, «сбивая» время после NTP-синка.
+  safetySettings.timeZoneOffset = preferences.getChar(PREF_KEY_TIMEZONE, 0);  // Default: UTC
   
   Serial.println("[PREFS] Safety settings loaded successfully");
 
