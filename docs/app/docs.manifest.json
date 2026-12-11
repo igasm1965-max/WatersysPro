@@ -14,6 +14,7 @@
   { "id": "cloud", "title": "Подключение к облаку", "group": "Docs", "path": "docs/CLOUD_CONNECT_GUIDE_RU.md" },
   { "id": "release-checklist", "title": "Чек-лист релиза", "group": "Docs", "path": "docs/PRODUCTION_RELEASE_CHECKLIST.md" },
   { "id": "deploy", "title": "Деплой на VPS", "group": "Plans", "path": "plans/DEPLOY_INSTRUCTIONS.md" },
+  { "id": "instrukciya", "title": "Инструкция по вводу в эксплуатацию", "group": "Plans", "path": "plans/INSTRUKCIYA_VVODA_V_EKSPLUATACIU_RU.md" },
   { "id": "wifi", "title": "Решение проблем WiFi", "group": "Plans", "path": "plans/wifi_troubleshooting_guide.md" },
   { "id": "mobile-readme", "title": "Mobile README", "group": "Mobile", "path": "mobile/README.md" },
   { "id": "mobile-build", "title": "Mobile Build APK", "group": "Mobile", "path": "mobile/BUILD.md" },

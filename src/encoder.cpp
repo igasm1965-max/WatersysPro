@@ -479,7 +479,7 @@ void onEncoderRight() {
   if (flags.inFilterWashInfo) {
     // Прокрутка информационных экранов
     filterWashScrollOffset++;
-    if (filterWashScrollOffset > 3) filterWashScrollOffset = 0;
+    if (filterWashScrollOffset >= FILTERWASH_INFO_PAGE_COUNT) filterWashScrollOffset = 0;
     return;
   }
   
@@ -551,7 +551,7 @@ void onEncoderLeft() {
   if (flags.inFilterWashInfo) {
     // Прокрутка информационных экранов назад
     filterWashScrollOffset--;
-    if (filterWashScrollOffset < 0) filterWashScrollOffset = 3;
+    if (filterWashScrollOffset < 0) filterWashScrollOffset = FILTERWASH_INFO_PAGE_COUNT - 1;
     return;
   }
   

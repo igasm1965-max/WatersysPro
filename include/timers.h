@@ -72,6 +72,22 @@ bool isTimerExpired(unsigned long timerStart, uint32_t duration);
 /// Получить оставшееся время таймера
 uint32_t getTimerRemaining(unsigned long timerStart, uint32_t duration);
 
+// ============ СОГЛАСОВАНИЕ РАБОЧИХ ТАЙМЕРОВ И ТАЙМАУТОВ БЕЗОПАСНОСТИ ============
+// Рабочий таймер режима не должен превышать (с учётом запаса) соответствующий
+// таймаут безопасности из инженерного меню, иначе автомат уйдёт в аварию по
+// таймауту раньше завершения режима. См. WORK_TIMER_SAFETY_MARGIN_* в config.h.
+
+/// Максимально допустимая длительность рабочего таймера (в секундах) с учётом
+/// текущего таймаута безопасности. 0 — для данного типа ограничения нет
+/// (например, Backlight timer).
+/// @param timerType 0=Settling, 1=Aeration, 2=Ozonation, 3=FilterWash, 4=Backlight
+uint32_t getMaxWorkTimerSeconds(uint8_t timerType);
+
+/// Минимально допустимый таймаут безопасности (в минутах) с учётом уже
+/// заданного рабочего таймера. 0 — для данного типа ограничения нет.
+/// @param timerType 0=Settling, 1=Aeration, 2=Ozonation, 3=FilterWash
+uint16_t getMinSafetyTimeoutMinutes(uint8_t timerType);
+
 // ============ ВСПОМОГАТЕЛЬНЫЕ ============
 
 /// Перевод секунд в часы, минуты, секунды

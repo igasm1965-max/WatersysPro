@@ -128,6 +128,61 @@ bool isTimeElapsed(unsigned long& lastTime, unsigned long interval) {
   return false;
 }
 
+// ============ СОГЛАСОВАНИЕ РАБОЧИХ ТАЙМЕРОВ И ТАЙМАУТОВ БЕЗОПАСНОСТИ ============
+
+/// Запас (в минутах) между рабочим таймером и таймаутом безопасности:
+/// max(WORK_TIMER_SAFETY_MARGIN_MIN, WORK_TIMER_SAFETY_MARGIN_PCT% от длительности).
+static uint16_t workSafetyMarginMinutes(uint16_t workMinutes) {
+  uint32_t pct = ((uint32_t)workMinutes * WORK_TIMER_SAFETY_MARGIN_PCT + 99U) / 100U;
+  if (pct < WORK_TIMER_SAFETY_MARGIN_MIN) pct = WORK_TIMER_SAFETY_MARGIN_MIN;
+  return (uint16_t)pct;
+}
+
+/// Таймаут безопасности (минуты) для типа рабочего таймера. 0 — нет ограничения.
+static uint16_t safetyTimeoutMinutesForType(uint8_t timerType) {
+  extern SafetySettings safetySettings;
+  switch (timerType) {
+    case 0: return safetySettings.timeoutSettling;    // Settling
+    case 1: return safetySettings.timeoutAeration;    // Aeration
+    case 2: return safetySettings.timeoutOzonation;   // Ozonation
+    case 3: return safetySettings.timeoutBackwash;    // FilterWash
+    default: return 0;                                // Backlight — без ограничения
+  }
+}
+
+/// Длительность рабочего таймера (секунды) для типа.
+static uint32_t workTimerSecondsForType(uint8_t timerType) {
+  extern uint32_t setlingDuration, aerationDuration, ozonationDuration,
+                  filterWashDuration, backlightDuration;
+  switch (timerType) {
+    case 0: return setlingDuration;
+    case 1: return aerationDuration;
+    case 2: return ozonationDuration;
+    case 3: return filterWashDuration;
+    case 4: return backlightDuration;
+    default: return 0;
+  }
+}
+
+uint32_t getMaxWorkTimerSeconds(uint8_t timerType) {
+  uint16_t safetyMin = safetyTimeoutMinutesForType(timerType);
+  if (safetyMin == 0) return 0;  // для данного типа ограничения нет
+  // Наибольшее W (минуты), при котором W + margin(W) <= safetyMin.
+  uint16_t w = safetyMin;
+  while (w > 0 && (uint32_t)w + workSafetyMarginMinutes(w) > safetyMin) {
+    w--;
+  }
+  return (uint32_t)w * 60UL;
+}
+
+uint16_t getMinSafetyTimeoutMinutes(uint8_t timerType) {
+  if (timerType > 3) return 0;  // только Settling/Aeration/Ozonation/FilterWash
+  uint32_t workSec = workTimerSecondsForType(timerType);
+  if (workSec == 0) return 0;
+  uint16_t workMin = (uint16_t)((workSec + 59UL) / 60UL);
+  return (uint16_t)(workMin + workSafetyMarginMinutes(workMin));
+}
+
 // ============ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ПРЕОБРАЗОВАНИЯ ВРЕМЕНИ ============
 
 /// Преобразует время из UTC в локальное время с использованием часового пояса

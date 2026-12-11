@@ -216,7 +216,13 @@ bool showPasswordScreen() {
  * @param unit Единица измерения ("min", "sec", etc.)
  */
 static void editValue(const char* title, uint16_t* value, uint16_t minVal, uint16_t maxVal, uint16_t step, const char* unit) {
+  // Приводим диапазон к корректному виду и зажимаем начальное значение в
+  // [minVal, maxVal], чтобы его нельзя было сохранить вне границ (например,
+  // когда minVal динамически зависит от рабочего таймера режима).
+  if (minVal > maxVal) minVal = maxVal;
   uint16_t tempValue = *value;
+  if (tempValue < minVal) tempValue = minVal;
+  if (tempValue > maxVal) tempValue = maxVal;
   uint16_t lastDisplayedValue = tempValue + 1;  // Гарантирует первую отрисовку
   bool editing = true;
   
@@ -297,17 +303,27 @@ void editTimeoutFilling() {
 }
 
 void editTimeoutOzonation() {
-  editValue("Timeout: OZONATION", &safetySettings.timeoutOzonation, 10, 480, 10, "min");
+  // Нельзя опустить таймаут безопасности ниже рабочего таймера озонации (+запас):
+  // иначе автомат уйдёт в аварию по таймауту раньше завершения озонации.
+  uint16_t minVal = getMinSafetyTimeoutMinutes(2);  // Ozonation timer
+  if (minVal < 10) minVal = 10;
+  editValue("Timeout: OZONATION", &safetySettings.timeoutOzonation, minVal, 480, 10, "min");
   saveSafetySettings();
 }
 
 void editTimeoutAeration() {
-  editValue("Timeout: AERATION", &safetySettings.timeoutAeration, 10, 480, 10, "min");
+  // Нельзя опустить таймаут безопасности ниже рабочего таймера аэрации (+запас).
+  uint16_t minVal = getMinSafetyTimeoutMinutes(1);  // Aeration timer
+  if (minVal < 10) minVal = 10;
+  editValue("Timeout: AERATION", &safetySettings.timeoutAeration, minVal, 480, 10, "min");
   saveSafetySettings();
 }
 
 void editTimeoutSettling() {
-  editValue("Timeout: SETTLING", &safetySettings.timeoutSettling, 60, 2880, 60, "min");
+  // Нельзя опустить таймаут безопасности ниже рабочего таймера отстаивания (+запас).
+  uint16_t minVal = getMinSafetyTimeoutMinutes(0);  // Settling timer
+  if (minVal < 60) minVal = 60;
+  editValue("Timeout: SETTLING", &safetySettings.timeoutSettling, minVal, 2880, 60, "min");
   saveSafetySettings();
 }
 
@@ -317,7 +333,10 @@ void editTimeoutFiltration() {
 }
 
 void editTimeoutBackwash() {
-  editValue("Timeout: BACKWASH", &safetySettings.timeoutBackwash, 5, 60, 5, "min");
+  // Нельзя опустить таймаут безопасности ниже рабочего таймера промывки (+запас).
+  uint16_t minVal = getMinSafetyTimeoutMinutes(3);  // FilterWash timer
+  if (minVal < 5) minVal = 5;
+  editValue("Timeout: BACKWASH", &safetySettings.timeoutBackwash, minVal, 60, 5, "min");
   saveSafetySettings();
 }
 
@@ -1397,6 +1416,36 @@ void saveSafetySettings() {
   Serial.println("[PREFS] Safety settings saved successfully");
 }
 
+/// Согласует рабочие таймеры режимов и соответствующие таймауты безопасности.
+/// Если таймаут безопасности меньше требуемого минимума (рабочий таймер + запас),
+/// он поднимается до минимума. Устраняет аварию по таймауту, которая на
+/// устройствах со старыми/несогласованными настройками возникает раньше
+/// завершения режима и не устраняется дистанционно (рабочий таймер правится
+/// только на устройстве).
+static void reconcileWorkTimersWithSafety() {
+  bool changed = false;
+  for (uint8_t t = 0; t < 4; t++) {
+    uint16_t required = getMinSafetyTimeoutMinutes(t);
+    if (required == 0) continue;
+    uint16_t* target = nullptr;
+    switch (t) {
+      case 0: target = &safetySettings.timeoutSettling; break;
+      case 1: target = &safetySettings.timeoutAeration; break;
+      case 2: target = &safetySettings.timeoutOzonation; break;
+      case 3: target = &safetySettings.timeoutBackwash; break;
+    }
+    if (target != nullptr && *target < required) {
+      Serial.printf("[SAFETY] Reconciled timeout type %u: %u -> %u min (work timer)\n",
+                    (unsigned)t, (unsigned)*target, (unsigned)required);
+      *target = required;
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveSafetySettings();
+  }
+}
+
 void loadSafetySettings() {
   // ============ ТАЙМАУТЫ БЕЗОПАСНОСТИ ============
   safetySettings.timeoutFilling = preferences.getUShort("sf_fill", DEFAULT_TIMEOUT_FILLING);
@@ -1432,6 +1481,10 @@ void loadSafetySettings() {
   safetySettings.timeZoneOffset = preferences.getChar("sf_tz", 0);  // Default: UTC
   
   Serial.println("[PREFS] Safety settings loaded successfully");
+
+  // Согласуем рабочие таймеры и таймауты безопасности: защита от аварии по
+  // таймауту, которую нельзя устранить дистанционно (см. reconcileWorkTimersWithSafety).
+  reconcileWorkTimersWithSafety();
 }
 
 /// Редактирует часовой пояс (смещение от UTC в часах)

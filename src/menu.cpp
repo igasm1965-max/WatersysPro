@@ -118,6 +118,30 @@ static void showSavedMessage() {
   delay(1000);
 }
 
+// Вспомогательная функция: сообщить, что значение превышает допустимый
+// максимум, и показать этот максимум (из параметров инженерного меню).
+static void showLimitMessage(const char* name, uint32_t maxSec) {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Limit exceeded");
+  lcd.setCursor(0, 1);
+  char buf[21];
+  uint32_t h = maxSec / 3600UL;
+  uint32_t m = (maxSec % 3600UL) / 60UL;
+  uint32_t s = maxSec % 60UL;
+  if (h > 0) {
+    snprintf(buf, sizeof(buf), "Max: %luh %lum", (unsigned long)h, (unsigned long)m);
+  } else if (m > 0) {
+    snprintf(buf, sizeof(buf), "Max: %lum %lus", (unsigned long)m, (unsigned long)s);
+  } else {
+    snprintf(buf, sizeof(buf), "Max: %lus", (unsigned long)s);
+  }
+  lcd.print(buf);
+  lcd.setCursor(0, 2);
+  lcd.print(name);
+  delay(2500);
+}
+
 // Показать короткое состояние включено/выключено
 static void showToggleStatus(const char* name, bool enabled) {
   extern SafeLCD lcd;
@@ -506,7 +530,14 @@ void CommonTimerHandler() {
   
   if (targetDuration != nullptr) {
     uint32_t current = *targetDuration;
-    
+    uint32_t maxDuration = getMaxWorkTimerSeconds(timerType);  // 0 — без ограничения
+
+    // Если сохранённое значение уже превышает допустимый максимум (например,
+    // осталось от старой прошивки), начинаем ввод с максимума.
+    if (maxDuration > 0 && current > maxDuration) {
+      current = maxDuration;
+    }
+
     // Разбиваем на компоненты
     uint8_t h = current / 3600;
     uint8_t m = (current % 3600) / 60;
@@ -522,7 +553,19 @@ void CommonTimerHandler() {
     
     // Сохраняем новое значение
     uint32_t newDuration = h * 3600UL + m * 60UL + s;
-    
+
+    // Проверка допустимого максимума: рабочий таймер не должен превышать
+    // соответствующий таймаут безопасности из инженерного меню. Иначе в
+    // автомате раньше сработает таймаут безопасности и уйдёт в аварию,
+    // которую нельзя устранить дистанционно (значение правится только на
+    // устройстве).
+    if (maxDuration > 0 && newDuration > maxDuration) {
+      Serial.printf("[MENU] Timer %u rejected: %lus > max %lus\n",
+                    timerType, (unsigned long)newDuration, (unsigned long)maxDuration);
+      showLimitMessage(title, maxDuration);
+      return;
+    }
+
     if (newDuration != *targetDuration) {
       *targetDuration = newDuration;
       saveTimerSetting(timerType, h, m, s);

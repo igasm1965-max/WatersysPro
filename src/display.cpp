@@ -19,6 +19,8 @@ static void displayFilterWashScreen1();
 static void displayFilterWashScreen2();
 static void displayFilterWashScreen3();
 static void displayFilterWashScreen4();
+static void displayFilterWashScreen5();
+static void displayFilterWashScreen6();
 void drawProgressBar(int x, int y, int width, int percent);
 extern void checkEncoderForMenu();
 extern sMenuItem mainMenu[];
@@ -293,13 +295,16 @@ void displayFilterWashInfo() {
       case 1: displayFilterWashScreen2(); break;
       case 2: displayFilterWashScreen3(); break;
       case 3: displayFilterWashScreen4(); break;
+      case 4: displayFilterWashScreen5(); break;
+      case 5: displayFilterWashScreen6(); break;
     }
     
     resetScreenInit = false;
     
     lcd.setCursor(17, 3);
     lcd.print(filterWashScrollOffset + 1);
-    lcd.print("/4");
+    lcd.print("/");
+    lcd.print(FILTERWASH_INFO_PAGE_COUNT);
   }
 }
 
@@ -522,6 +527,75 @@ static void displayFilterWashScreen4() {
 
   lcd.setCursor(0, 3);
   lcd.print("                    ");
+}
+
+/// Выводит строку в заданной строке LCD, выравнивая влево и очищая хвост
+static void printInfoRow(int row, const char* text) {
+  extern SafeLCD lcd;
+  char buf[21];
+  snprintf(buf, sizeof(buf), "%-20s", text);
+  lcd.setCursor(0, row);
+  lcd.print(buf);
+}
+
+/// Информационный экран 5: рабочие таймеры в полном формате ЧЧ:ММ:СС
+/// (озонирование, аэрация, отстаивание, промывка фильтра)
+static void displayFilterWashScreen5() {
+  extern SafeLCD lcd;
+  extern uint32_t setlingDuration, aerationDuration, ozonationDuration, filterWashDuration;
+
+  uint8_t h, m, s;
+  char line[24];
+
+  secondsToHMS(ozonationDuration, h, m, s);
+  snprintf(line, sizeof(line), "Ozonation %02u:%02u:%02u", (unsigned)h, (unsigned)m, (unsigned)s);
+  printInfoRow(0, line);
+
+  secondsToHMS(aerationDuration, h, m, s);
+  snprintf(line, sizeof(line), "Aeration  %02u:%02u:%02u", (unsigned)h, (unsigned)m, (unsigned)s);
+  printInfoRow(1, line);
+
+  secondsToHMS(setlingDuration, h, m, s);
+  snprintf(line, sizeof(line), "Settling  %02u:%02u:%02u", (unsigned)h, (unsigned)m, (unsigned)s);
+  printInfoRow(2, line);
+
+  // Нижняя строка ограничена по длине (последние 3 символа занимает индикатор n/N)
+  secondsToHMS(filterWashDuration, h, m, s);
+  snprintf(line, sizeof(line), "Wash %02u:%02u:%02u", (unsigned)h, (unsigned)m, (unsigned)s);
+  printInfoRow(3, line);
+}
+
+/// Информационный экран 6: период промывки фильтра и уровни баков 1/2
+/// в полном формате (период — дни/часы/минуты, уровни — min-max в см)
+static void displayFilterWashScreen6() {
+  extern SafeLCD lcd;
+  extern uint32_t filterCleaningInterval;
+  extern TankParams tank1, tank2;
+
+  char line[24];
+
+  // Период промывки фильтра в полном формате (дни/часы/минуты)
+  char per[16];
+  if (filterCleaningInterval == 0) {
+    snprintf(per, sizeof(per), "not set");
+  } else {
+    uint32_t days = filterCleaningInterval / 86400UL;
+    uint32_t hours = (filterCleaningInterval % 86400UL) / 3600UL;
+    uint32_t minutes = (filterCleaningInterval % 3600UL) / 60UL;
+    snprintf(per, sizeof(per), "%lud %02luh %02lum",
+             (unsigned long)days, (unsigned long)hours, (unsigned long)minutes);
+  }
+  snprintf(line, sizeof(line), "Period: %s", per);
+  printInfoRow(0, line);
+
+  // Уровни баков 1 и 2 в полном формате (min-max см)
+  snprintf(line, sizeof(line), "Tank1: %d-%d cm", tank1.minLevel, tank1.maxLevel);
+  printInfoRow(1, line);
+
+  snprintf(line, sizeof(line), "Tank2: %d-%d cm", tank2.minLevel, tank2.maxLevel);
+  printInfoRow(2, line);
+
+  printInfoRow(3, "");
 }
 
 /// Выход из экрана обратной промывки
