@@ -1,4 +1,10 @@
 
+/**
+ * @file event_logging.cpp
+ * @brief Реализация логирования событий (RAM + SD-карта)
+ * @details Функции сохранения, чтения и управления событиями
+ */
+
 // Для delay()
 #include <Arduino.h>
 // esp_reset_reason_t / ESP_RST_* — для расшифровки причины сброса в журнале
@@ -12,32 +18,19 @@
 #include "event_logging.h"
 #include "vqtt.h"   // for vqtt_publishSingleEvent()
 #include "utils.h"  // for sdMux
+#include "config.h"
+#include "structures.h"
+#include "encoder.h"
+// Web UI assets are stored in LittleFS; logs themselves are stored on SD
+// when a card is present. When no card is installed, logs stay in the RAM
+// ring buffer and are published over MQTT.
+#include <SD.h>
 
 // helper to determine whether we should write/read logs from SD card
 static bool logsOnSD() {
     extern bool sdPresent;
     return sdPresent;
 }
-
-
-/**
- * @file event_logging.cpp
- * @brief Реализация логирования событий (RAM + SD-карта)
- * @details Функции сохранения, чтения и управления событиями
- */
-
-#include <Arduino.h>
-#include "event_logging.h"
-#include "config.h"
-#include "structures.h"
-// Web UI assets are stored in LittleFS; logs themselves are stored on SD
-// when a card is present. When no card is installed, logs stay in the RAM
-// ring buffer and are published over MQTT.
-// removed SPIFFS-specific code
-#include <SD.h>
-#include "menu.h"
-#include "display.h"
-#include "encoder.h"
 
 // forward declarations
 static const char* getLogSourceString(LogSource src);
@@ -48,11 +41,22 @@ static int formatLogLine(const EventLog& e, int seconds, char* buf, size_t n);
 // MQTT-callback. Кольцевой буфер eventLogs/eventLogIndex защищаем отдельным
 // рекурсивным мьютексом (SdLockGuard покрывает только доступ к SD/SPI).
 static SemaphoreHandle_t s_logMux = nullptr;
+// Статически размещённое хранилище мьютекса: создание через *_Static не зовёт
+// malloc, поэтому безопасно под portENTER_CRITICAL (без риска взять блокировку
+// кучи при выключенных прерываниях).
+static StaticSemaphore_t s_logMuxStorage;
 
 static void logMuxEnsure() {
+  if (s_logMux != nullptr) return;
+  // Двойная проверка под критической секцией: saveEventLog зовётся из главного
+  // цикла, AsyncTCP и MQTT-задачи. Без неё две задачи могли создать два разных
+  // мьютекса (один утекал) и «защита» становилась фиктивной.
+  static portMUX_TYPE s_logMuxInitMux = portMUX_INITIALIZER_UNLOCKED;
+  portENTER_CRITICAL(&s_logMuxInitMux);
   if (s_logMux == nullptr) {
-    s_logMux = xSemaphoreCreateRecursiveMutex();
+    s_logMux = xSemaphoreCreateRecursiveMutexStatic(&s_logMuxStorage);
   }
+  portEXIT_CRITICAL(&s_logMuxInitMux);
 }
 
 /// RAII-обёртка над рекурсивным мьютексом ОЗУ-буфера журнала.
@@ -190,17 +194,14 @@ static bool ensureActiveLogFile() {
 
 // ============ ИНИЦИАЛИЗАЦИЯ ФАЙЛОВОЙ СИСТЕМЫ ============
 
-/// Инициализирует файловую систему (LittleFS)
-// attempt to convert any old binary-format log file to new text format
+/// Однократно конвертирует старый бинарный журнал /events.log в текстовый формат.
+/// Работает только при наличии SD-карты; без карты делать нечего.
 void migrateOldBinaryLog() {
     SdLockGuard _sd;
     const char *path = "/events.log";
-    // pick filesystem based on card presence
     File f;
     if (logsOnSD()) {
       f = SD.open(path, "r");
-    } else {
-// removed SPIFFS-specific code
     }
     if (!f) return;
     size_t sz = f.size();
@@ -215,8 +216,6 @@ void migrateOldBinaryLog() {
                 File fr;
                 if (logsOnSD()) {
                   fr = SD.open(path, "r");
-                } else {
-// removed SPIFFS-specific code
                 }
                 while (fr && fr.available() >= sizeof(EventLog)) {
                     EventLog ev;
@@ -227,8 +226,6 @@ void migrateOldBinaryLog() {
                 File fw;
                 if (logsOnSD()) {
                   fw = SD.open(path, "w");
-                } else {
-// removed SPIFFS-specific code
                 }
                 if (fw) {
                     for (auto &e : list) {
@@ -246,13 +243,6 @@ void migrateOldBinaryLog() {
     }
     f.close();
 }
-
-void initSPIFFS() {
-  // still initialise SPIFFS because we serve UI pages from it; we no longer
-  // create or touch the events.log here when an SD card is available.
-// removed SPIFFS-specific code
-}
-
 
 // ============ БУФЕРИЗОВАННАЯ ЗАПИСЬ ЖУРНАЛА НА SD ============
 // Строки копятся в ОЗУ и сбрасываются на карту пакетом (по порогу объёма или
@@ -305,6 +295,7 @@ static void rotateLogFileIfNeeded() {
 /// и перед loadEventLogs().
 void initEventLogging() {
   logMuxEnsure();
+  refreshLogFilterCache();  // первичный прогрев RAM-кэша фильтра логов
   SdLockGuard _sd;
   if (logsOnSD()) ensureActiveLogFile();
 }
@@ -375,6 +366,25 @@ static volatile uint32_t s_logVersion = 0;
 
 uint32_t getLogVersion() { return s_logVersion; }
 
+// Кэш маски фильтра логов. saveEventLog() вызывается из задач AsyncTCP/MQTT,
+// и читать объект Preferences оттуда нельзя (web_server открывает/закрывает
+// его — см. находку №2 в web_server.cpp). Значение обновляется из главного
+// цикла (единственный безопасный владелец NVS) через refreshLogFilterCache().
+static uint32_t s_logFilterMask = (uint32_t)PREF_KEY_LOG_FILTER_DEFAULT;
+
+/// Обновляет RAM-кэш маски фильтра логов (не чаще 1 раза в секунду).
+void refreshLogFilterCache() {
+  static unsigned long lastRead = 0;
+  unsigned long now = millis();
+  if (lastRead != 0 && (now - lastRead) < 1000UL) return;
+  lastRead = now;
+  extern bool prefsIsAvailable();
+  extern Preferences preferences;
+  if (prefsIsAvailable()) {
+    s_logFilterMask = preferences.getULong(PREF_KEY_LOG_FILTER, (uint32_t)PREF_KEY_LOG_FILTER_DEFAULT);
+  }
+}
+
 /// Сохраняет событие в журнал (перегрузка с двумя параметрами)
 void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param) {
   saveEventLog(level, eventType, param, 0);
@@ -389,6 +399,7 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
   // dedupe state kept across calls
   static EventLog lastPersisted = {0};
   static uint16_t repeatCount = 0;
+  static unsigned long lastPersistedMs = 0;  // время последней записи (окно дедупа)
 
   // Получаем текущую дату/время (безопасно — может вызываться до инициализации RTC).
   // Время берём из кэша главного цикла: saveEventLog вызывается и из сетевых задач
@@ -429,12 +440,14 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
     s_logVersion++;  // сигнал WS-клиентам о новом событии
   }
 
-  // Debug: log to Serial that we saved to RAM
+#ifdef DEBUG_LOG
+  // Отладочный вывод — только под флагом, иначе сотни строк в минуту.
   Serial.printf("[EventLog] saved to RAM idx=%d type=%d level=%d param=%u src=%u\n", savedIndex, eventType, level, (unsigned int)param, additionalInfo);
+#endif
 
-  // Determine whether logging should be persistent based on the filter
-  extern Preferences preferences;
-  uint32_t filterMask = preferences.getULong(PREF_KEY_LOG_FILTER, (uint32_t)PREF_KEY_LOG_FILTER_DEFAULT);
+  // Фильтр берём из RAM-кэша (обновляется из главного цикла), чтобы НЕ читать
+  // объект Preferences из задач AsyncTCP/MQTT — см. refreshLogFilterCache().
+  uint32_t filterMask = s_logFilterMask;
 
   auto mapEventToBit = [&](uint8_t evType, LogLevel lvl)->uint32_t {
     switch(evType) {
@@ -475,19 +488,27 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
 
   if (shouldWrite) {
     SdLockGuard _sd;  // сериализуем доступ к SD/SPI
-    // Дедупликация по факту смены события (edge-triggered): подавляем подряд
-    // идущие одинаковые события независимо от времени. Первое событие пишем
-    // полностью, последующие повторы только считаем; сводка о повторах
-    // записывается перед следующим отличающимся событием.
-    if (entry.eventType == lastPersisted.eventType &&
-        entry.eventParam == lastPersisted.eventParam &&
-        entry.level == lastPersisted.level &&
-        entry.additionalInfo == lastPersisted.additionalInfo) {
+    unsigned long nowMs = millis();
+    // Дедупликация edge-triggered ТОЛЬКО в пределах окна времени: одинаковые
+    // события, идущие подряд в пределах EVENT_DEDUPE_WINDOW_MS, считаем повторами.
+    // То же событие, повторённое позже (например, следующий цикл наполнения или
+    // промывки через часы), пишется полноценно — иначе история циклов схлопнулась
+    // бы в одну строку "(repeated N times)" без даты и времени.
+    bool sameAsLast = (entry.eventType == lastPersisted.eventType &&
+                       entry.eventParam == lastPersisted.eventParam &&
+                       entry.level == lastPersisted.level &&
+                       entry.additionalInfo == lastPersisted.additionalInfo);
+    if (sameAsLast && (nowMs - lastPersistedMs) < EVENT_DEDUPE_WINDOW_MS) {
       repeatCount++;
+      lastPersistedMs = nowMs;  // окно скользит: серия повторов продлевает его
       return; // skip writing duplicate
     }
 
-    // if we had repeats, append a summary line to the SD buffer first
+    // Если были повторы — сначала дописываем строку-сводку в SD-буфер.
+    // ВНИМАНИЕ: сводка идёт только в SD (sdLogBuffer); ОЗУ-кольцо eventLogs её
+    // не получает, поэтому RAM и SD могут расходиться по содержанию. Это
+    // осознанно: кольцо хранит только реальные события, а сводка — деталь
+    // дискового журнала. Расхождение задокументировано, а не устранено.
     if (repeatCount > 0) {
       char rpt[100];
       int rlen = snprintf(rpt, sizeof(rpt), "(previous event repeated %u times)\n", repeatCount);
@@ -520,8 +541,9 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
       Serial.printf("[ERROR] Failed to save event %d\n", eventType);
     }
 
-    // Запоминаем последнее записанное событие для дедупликации повторов
+    // Запоминаем последнее записанное событие и время для дедупликации повторов
     lastPersisted = entry;
+    lastPersistedMs = nowMs;
   } else {
     Serial.printf("[DEBUG] Event %d skipped by log filter\n", eventType);
   }
@@ -539,7 +561,6 @@ void saveWDTStats() {
       f.write((uint8_t*)&wdtStats, sizeof(wdtStats));
       f.close();
     }
-// removed SPIFFS-specific code
   }
 }
 
@@ -552,16 +573,17 @@ void saveWDTStats() {
 /// Handles two formats:
 ///   DD.MM.YYYY HH:MM - type:XX param:XX lvl:X ...   (without seconds, from prune/deleteOld)
 ///   DD.MM.YYYY HH:MM:SS - type:XX param:XX lvl:X ... (with seconds, from saveEventLog)
-static bool parseLogLine(const String &line, EventLog &out) {
+static bool parseLogLine(const char* line, EventLog &out) {
+    if (!line) return false;
     int d,m,y,h,mi,s,type,param,lvl;
     // Try with seconds first
-    int scanned = sscanf(line.c_str(), "%d.%d.%d %d:%d:%d - type:%d param:%d lvl:%d",
+    int scanned = sscanf(line, "%d.%d.%d %d:%d:%d - type:%d param:%d lvl:%d",
                          &d,&m,&y,&h,&mi,&s,&type,&param,&lvl);
     if (scanned == 9) {
         // Format with seconds — parsed successfully
     } else {
         // Try without seconds
-        scanned = sscanf(line.c_str(), "%d.%d.%d %d:%d - type:%d param:%d lvl:%d",
+        scanned = sscanf(line, "%d.%d.%d %d:%d - type:%d param:%d lvl:%d",
                          &d,&m,&y,&h,&mi,&type,&param,&lvl);
         if (scanned != 8) return false;
     }
@@ -575,10 +597,10 @@ static bool parseLogLine(const String &line, EventLog &out) {
     out.level = (LogLevel)lvl;
     // Восстанавливаем источник (additionalInfo) из текстового тега в конце строки.
     out.additionalInfo = SRC_NONE;
-    if (line.indexOf("[web]") >= 0) out.additionalInfo = SRC_WEB;
-    else if (line.indexOf("[mqtt]") >= 0) out.additionalInfo = SRC_MQTT;
-    else if (line.indexOf("[button]") >= 0) out.additionalInfo = SRC_BUTTON;
-    else if (line.indexOf("[system]") >= 0) out.additionalInfo = SRC_SYSTEM;
+    if (strstr(line, "[web]")) out.additionalInfo = SRC_WEB;
+    else if (strstr(line, "[mqtt]")) out.additionalInfo = SRC_MQTT;
+    else if (strstr(line, "[button]")) out.additionalInfo = SRC_BUTTON;
+    else if (strstr(line, "[system]")) out.additionalInfo = SRC_SYSTEM;
     return true;
 }
 
@@ -610,9 +632,16 @@ static int formatLogLine(const EventLog& e, int seconds, char* buf, size_t n) {
 static void migrateLegacyLogFile() {
   if (!SD.exists("/events.log")) return;
   if (!SD.exists(LOG_DIR_PATH)) SD.mkdir(LOG_DIR_PATH);
-  // Не перезаписываем уже существующий первый файл новой схемы.
+  // Не перезаписываем уже существующий первый файл новой схемы. Старый журнал
+  // НЕ удаляем молча — переименовываем в .bak, решение об удалении принимает
+  // человек (иначе история теряется безвозвратно).
   if (SD.exists("/logs/log-0001.txt")) {
-    SD.remove("/events.log");
+    if (!SD.exists("/events.log.bak")) {
+      SD.rename("/events.log", "/events.log.bak");
+      Serial.println("[EventLog] kept legacy /events.log as /events.log.bak");
+    } else {
+      SD.remove("/events.log");
+    }
     return;
   }
   File src = SD.open("/events.log", FILE_READ);
@@ -643,18 +672,42 @@ void loadEventLogs() {
   File f = SD.open(logFilePath(s_activeLogIndex), "r");
   if (!f) return;
 
-  // Читаем файл целиком, удерживая в кольце только последние N строк.
+  // Читаем файл блоками (512 байт) в фиксированный буфер и режем строки по '\n'.
+  // В отличие от readStringUntil('\n') это не создаёт String на каждую строку —
+  // нет сотен тысяч аллокаций и фрагментации кучи при большом активном файле.
   static EventLog tail[EVENT_LOG_BUFFER_SIZE];
   int count = 0;
-  while (f.available()) {
-    String line = f.readStringUntil('\n');
-    if (line.length() == 0) continue;
+  char line[EVENT_LOG_LINE_LEN];
+  size_t lineLen = 0;
+  uint8_t chunk[512];
+  size_t bytesRead;
+  while ((bytesRead = f.read(chunk, sizeof(chunk))) > 0) {
+    for (size_t i = 0; i < bytesRead; i++) {
+      char c = (char)chunk[i];
+      if (c == '\n') {
+        if (lineLen > 0) {
+          line[lineLen] = '\0';
+          EventLog ev;
+          if (parseLogLine(line, ev)) {
+            tail[count % EVENT_LOG_BUFFER_SIZE] = ev;
+            count++;
+          }
+          lineLen = 0;
+        }
+      } else if (c != '\r' && lineLen < sizeof(line) - 1) {
+        line[lineLen++] = c;
+      }
+    }
+    WDT_RESET();
+  }
+  // Последняя строка может не иметь завершающего '\n'.
+  if (lineLen > 0) {
+    line[lineLen] = '\0';
     EventLog ev;
     if (parseLogLine(line, ev)) {
       tail[count % EVENT_LOG_BUFFER_SIZE] = ev;
       count++;
     }
-    WDT_RESET();
   }
   f.close();
 
@@ -670,17 +723,6 @@ void loadEventLogs() {
   }
 }
 
-// NOTE: after moving logs to SD we no longer need a generic SPIFFS->SD
-// copy helper.  The only use of copyFileToSD was in exportLogsToSD, which is
-// now reimplemented to rotate the SD logfile directly.  We'll keep this
-// function around in case older code paths still refer to it but mark it
-// deprecated.
-static bool copyFileToSD(const char* spiffsPath, const char* sdPath) {
-  // deprecated; behave like false
-  (void)spiffsPath;
-  (void)sdPath;
-  return false;
-}
 
 /// Экспорт журнала: принудительная ротация. Текущий активный файл остаётся
 /// архивом, создаётся новый файл с инкрементированным номером.
@@ -803,7 +845,7 @@ void deleteOldEventLogs(uint32_t maxAgeSeconds) {
           String line = src.readStringUntil('\n');
           if (line.length() == 0) continue;
           EventLog ev;
-          if (parseLogLine(line, ev)) {
+          if (parseLogLine(line.c_str(), ev)) {
             DateTime et(ev.year, ev.month, ev.day, ev.hour, ev.minute, 0);
             uint32_t age = (nowSec >= et.unixtime()) ? (nowSec - et.unixtime()) : 0;
             if (age <= maxAgeSeconds) {
@@ -914,7 +956,7 @@ String exportEventsAsText() {
   // Добавляем заголовок с мета-информацией для диагностики
   char header[64];
   int headerLen = snprintf(header, sizeof(header),
-    "# Events: %d | Buffer: %d/200\n", total, total);
+    "# Events: %d | Buffer: %d/%d\n", total, total, (int)EVENT_LOG_BUFFER_SIZE);
   out.concat(header, headerLen);
 
   // Если нет событий — возвращаем только заголовок с пометкой
@@ -1052,40 +1094,34 @@ int getEventCount() {
   return getEventLogCount();
 }
 
-/// Получает событие по индексу
-EventLog* getEventLog(int index) {
-  extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
-  
-  if (index < 0 || index >= 200) {
-    return NULL;
-  }
-  return &eventLogs[index];
-}
-
-/// Получает событие по индексу (возвращает n-ое событие в хронологическом порядке: 0=oldest, N-1=newest)
-EventLog* getEventByIndexSimple(int index) {
+/// Копирует n-ое событие в хронологическом порядке (0=oldest, N-1=newest) в out.
+/// Возвращает копию по значению, а не указатель в кольцо: вызывающий читает поля
+/// уже после снятия мьютекса, и параллельная запись saveEventLog могла бы затереть
+/// слот прямо между возвратом указателя и чтением полей.
+bool getEventByIndexSimple(int index, EventLog& out) {
   extern EventLog eventLogs[EVENT_LOG_BUFFER_SIZE];
   extern uint8_t eventLogIndex; // next write position
 
   LogLockGuard _ll;
   int total = getEventLogCount();
-  if (index < 0 || index >= total) return NULL;
+  if (index < 0 || index >= total) return false;
 
   // Если буфер ещё не заполнился полностью — записи упакованы в [0..total-1]
   int start = (total < EVENT_LOG_BUFFER_SIZE) ? 0 : eventLogIndex; // старейший элемент
 
   int storageIndex = (start + index) % EVENT_LOG_BUFFER_SIZE;
-  // На всякий случай: если слот пустой — пытаемся найти ближайшую непустую запись
+  // На всякий случай: если слот пустой — ищем ближайшую непустую запись.
   if (eventLogs[storageIndex].eventType == 0) {
-    // Ищем вперёд до тех пор, пока не найдём непустой слот
     int i = storageIndex;
-    for (int k = 0; k < 200; ++k) {
-      if (eventLogs[i].eventType != 0) return &eventLogs[i];
+    bool found = false;
+    for (int k = 0; k < EVENT_LOG_BUFFER_SIZE; ++k) {
+      if (eventLogs[i].eventType != 0) { storageIndex = i; found = true; break; }
       i = (i + 1) % EVENT_LOG_BUFFER_SIZE;
     }
-    return NULL;
+    if (!found) return false;
   }
-  return &eventLogs[storageIndex];
+  out = eventLogs[storageIndex];
+  return true;
 }
 
 // ============ ФИЛЬТРАЦИЯ СОБЫТИЙ ============
@@ -1469,11 +1505,11 @@ void checkAndCleanOldLogs() {
 bool getLastEventTime(uint8_t eventType, uint16_t param, uint8_t &hour, uint8_t &minute) {
   int total = getEventCount();
   for (int i = total - 1; i >= 0; --i) {
-    EventLog* ev = getEventByIndexSimple(i);
-    if (!ev) continue;
-    if (ev->eventType == eventType && ev->eventParam == param) {
-      hour = ev->hour;
-      minute = ev->minute;
+    EventLog ev;
+    if (!getEventByIndexSimple(i, ev)) continue;
+    if (ev.eventType == eventType && ev.eventParam == param) {
+      hour = ev.hour;
+      minute = ev.minute;
       return true;
     }
   }
@@ -1487,7 +1523,8 @@ void displayEventList(int currentIndex, int totalEvents) {
   extern SafeLCD lcd;
   // Map display index (0 = newest) to storage index (0 = oldest)
   int mappedIndex = (totalEvents > 0) ? (totalEvents - 1 - currentIndex) : currentIndex;
-  EventLog* event = getEventByIndexSimple(mappedIndex);
+  EventLog event;
+  if (!getEventByIndexSimple(mappedIndex, event)) return;
   lcd.clear();
   lcd.setCursor(0, 0);
   lcd.print("Event ");
@@ -1496,28 +1533,28 @@ void displayEventList(int currentIndex, int totalEvents) {
   lcd.print(totalEvents);
 
   char eventDesc[20];
-  getEventTypeShort(event->level, event->eventType, event->eventParam, eventDesc, sizeof(eventDesc));
+  getEventTypeShort(event.level, event.eventType, event.eventParam, eventDesc, sizeof(eventDesc));
   lcd.setCursor(0, 1);
   lcd.print(eventDesc);
 
   // Show time on line 2 (HH:MM) and date on line 3 (DD.MM)
   lcd.setCursor(0, 2);
-  if (event->eventType != 0) {
-    if (event->hour < 10) lcd.print('0');
-    lcd.print(event->hour);
+  if (event.eventType != 0) {
+    if (event.hour < 10) lcd.print('0');
+    lcd.print(event.hour);
     lcd.print(":");
-    if (event->minute < 10) lcd.print('0');
-    lcd.print(event->minute);
+    if (event.minute < 10) lcd.print('0');
+    lcd.print(event.minute);
   } else {
     lcd.print("No data");
   }
 
   lcd.setCursor(0, 3);
-  if (event->eventType != 0) {
-    if (event->day < 10) lcd.print('0');
-    lcd.print(event->day); lcd.print('.');
-    if (event->month < 10) lcd.print('0');
-    lcd.print(event->month);
+  if (event.eventType != 0) {
+    if (event.day < 10) lcd.print('0');
+    lcd.print(event.day); lcd.print('.');
+    if (event.month < 10) lcd.print('0');
+    lcd.print(event.month);
   } else {
     for (int i = 0; i < 5; ++i) lcd.print(' ');
   }
@@ -1528,30 +1565,30 @@ void displayEventDetails(int eventIndex, int totalEvents) {
   extern SafeLCD lcd;
   // Map display index (0 = newest) to storage index
   int mappedIndex = (totalEvents > 0) ? (totalEvents - 1 - eventIndex) : eventIndex;
-  EventLog* event = getEventByIndexSimple(mappedIndex);
-  if (!event) return;
+  EventLog event;
+  if (!getEventByIndexSimple(mappedIndex, event)) return;
 
   lcd.clear();
   // Line 0: date DD.MM.YYYY
   lcd.setCursor(0, 0);
-  if (event->day < 10) lcd.print('0');
-  lcd.print(event->day); lcd.print('.');
-  if (event->month < 10) lcd.print('0');
-  lcd.print(event->month); lcd.print('.');
-  lcd.print(event->year);
+  if (event.day < 10) lcd.print('0');
+  lcd.print(event.day); lcd.print('.');
+  if (event.month < 10) lcd.print('0');
+  lcd.print(event.month); lcd.print('.');
+  lcd.print(event.year);
 
   // Line 1: time HH:MM
   lcd.setCursor(0, 1);
-  if (event->hour < 10) lcd.print('0');
-  lcd.print(event->hour);
+  if (event.hour < 10) lcd.print('0');
+  lcd.print(event.hour);
   lcd.print(':');
-  if (event->minute < 10) lcd.print('0');
-  lcd.print(event->minute);
+  if (event.minute < 10) lcd.print('0');
+  lcd.print(event.minute);
 
   // Line 2: event name (possibly truncated)
   lcd.setCursor(0, 2);
   {
-    String txt = getEventText(event->eventType);
+    String txt = getEventText(event.eventType);
     if (txt.length() > 20) txt = txt.substring(0, 20);
     lcd.print(txt);
     for (int i = txt.length(); i < 20; ++i) lcd.print(' ');
@@ -1562,14 +1599,14 @@ void displayEventDetails(int eventIndex, int totalEvents) {
   char buf[21];
   // Format level label as [D]/[I]/[W]/[E]
   char levelLabel[4] = "[ ]";
-  switch (event->level) {
+  switch (event.level) {
     case LOG_DEBUG: levelLabel[1] = 'D'; break;
     case LOG_INFO: levelLabel[1] = 'I'; break;
     case LOG_WARNING: levelLabel[1] = 'W'; break;
     case LOG_ERROR: levelLabel[1] = 'E'; break;
     default: levelLabel[1] = ' '; break;
   }
-  snprintf(buf, sizeof(buf), "Code:%03d %s", event->eventType, levelLabel);
+  snprintf(buf, sizeof(buf), "Code:%03d %s", event.eventType, levelLabel);
   lcd.print(buf);
   for (int i = strlen(buf); i < 20; ++i) lcd.print(' ');
 }

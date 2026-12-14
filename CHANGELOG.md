@@ -1,5 +1,24 @@
 # История изменений
 
+## [1.6.3] - 2026-12-14
+
+### Исправлено (надёжность журнала событий по итогам ревью `event_logging.cpp`)
+- **Дедупликация повторов ограничена временным окном.** Ранее одинаковые подряд идущие события подавлялись независимо от времени, из-за чего повторяющиеся циклы (наполнение, промывка, ручные операции) могли схлопнуться в одну строку `(repeated N times)` без даты и времени. Введена константа [`EVENT_DEDUPE_WINDOW_MS`](include/config.h:353); вне окна то же событие пишется полноценно ([`saveEventLog()`](src/event_logging.cpp:395)). Расхождение RAM/SD по строке-сводке задокументировано в коде.
+- **Устранена гонка создания мьютекса ОЗУ-буфера.** [`logMuxEnsure()`](src/event_logging.cpp:56) теперь использует двойную проверку под критической секцией `portENTER_CRITICAL` и статически размещённый мьютекс (`xSemaphoreCreateRecursiveMutexStatic`) — две задачи больше не могут создать два разных мьютекса.
+- **Убран возврат указателя за пределы блокировки.** [`getEventByIndexSimple()`](src/event_logging.cpp:1102) возвращает копию события по значению, а не указатель в кольцо; обновлены [`getLastEventTime()`](src/event_logging.cpp:1508), [`displayEventList()`](src/event_logging.cpp:1526), [`displayEventDetails()`](src/event_logging.cpp:1568).
+- **Legacy-журнал не удаляется молча.** [`migrateLegacyLogFile()`](src/event_logging.cpp:641) при существующей новой схеме переименовывает `/events.log` в `/events.log.bak` вместо удаления.
+- **Блочное чтение при загрузке журнала.** [`loadEventLogs()`](src/event_logging.cpp:664) читает файл порциями по 512 байт вместо `readStringUntil` — устранены сотни тысяч аллокаций и фрагментация кучи на старте; [`parseLogLine()`](src/event_logging.cpp:576) переведён на `const char*`.
+- **Фильтр логов вынесен в RAM-кэш.** [`saveEventLog()`](src/event_logging.cpp:395) больше не читает `Preferences` из задач AsyncTCP/MQTT; кэш обновляется из главного цикла ([`refreshLogFilterCache()`](src/event_logging.cpp:395)).
+
+### Удалено (мёртвый код)
+- Каркас SPIFFS: `initSPIFFS()`, пустые ветки `else` в [`migrateOldBinaryLog()`](src/event_logging.cpp:206), `copyFileToSD()`, `getEventLog(int)`; убраны дублирующиеся `#include` и второй блок документации.
+- `checkOverflow()` в [`src/emergency.cpp`](src/emergency.cpp) — мёртвая функция с инвертированной относительно семантики «расстояние до воды» логикой (не вызывалась и не была объявлена).
+
+### Изменено
+- Отладочный вывод [`saveEventLog()`](src/event_logging.cpp:395) переведён под `#ifdef DEBUG_LOG`.
+- Хардкод `200` заменён на `EVENT_LOG_BUFFER_SIZE` (заголовок экспорта, обход кольца).
+- В [`config.h`](include/config.h:348) зафиксирован инвариант: код события `0` зарезервирован как маркер пустого слота.
+
 ## [1.6.2] - 2026-12-11
 
 ### Исправлено (часовой пояс «сбивал» время)

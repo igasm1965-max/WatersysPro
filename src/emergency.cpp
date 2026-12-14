@@ -113,17 +113,6 @@ void updateEmergencyMonitoring() {
   }
 }
 
-/// Проверяет переполнение бака
-bool checkOverflow() {
-  extern int tank1Level, tank2Level;
-  extern TankParams tank1, tank2;
-  
-  if (tank1Level > tank1.maxLevel || tank2Level > tank2.maxLevel) {
-    return true;
-  }
-  return false;
-}
-
 // Removed: unused hardware-check helpers (checkRelayFault/checkOverheating/checkLowVoltage).
 
 // ============ ОБРАБОТКА АВАРИИ ============

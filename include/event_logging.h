@@ -39,8 +39,6 @@ const char* getEventCategoryName(uint8_t eventType);
 
 // ============ ИНИЦИАЛИЗАЦИЯ ФАЙЛОВОЙ СИСТЕМЫ ============
 
-// removed SPIFFS-specific code
-
 /// Migrate any existing binary-format event log to the new text format.
 /// Called automatically during initialization but can be invoked manually.
 void migrateOldBinaryLog();
@@ -73,7 +71,9 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
 /// Веб-сервер читает её для push-уведомления WebSocket-клиентов о новых логах.
 uint32_t getLogVersion();
 
-// removed SPIFFS-specific code
+/// Обновляет RAM-кэш маски фильтра логов. Вызывать из главного цикла; внутри
+/// троттлинг до 1 раза в секунду. Убирает чтение Preferences из сетевых задач.
+void refreshLogFilterCache();
 
 /// Экспорт событий в удобочитаемом текстовом формате
 String exportEventsAsText();
@@ -121,8 +121,10 @@ void saveEventLogs();
 /// Получение количества событий
 int getEventCount();
 
-/// Получение события по индексу
-EventLog* getEventByIndexSimple(int index);
+/// Копирует событие по индексу (0=oldest, N-1=newest) в out.
+/// Возвращает false, если индекс вне диапазона. Копия по значению (не указатель)
+/// безопасна при параллельной записи saveEventLog из другой задачи.
+bool getEventByIndexSimple(int index, EventLog& out);
 
 /// Сравнение двух событий по времени
 int compareEvents(EventLog* event1, EventLog* event2);

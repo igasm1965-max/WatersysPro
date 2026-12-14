@@ -673,6 +673,10 @@ void loopESP32() {
     // Периодический сброс буфера журнала на SD (по порогу объёма или таймауту)
     flushEventLogsToSD();
 
+    // Обновление RAM-кэша фильтра логов из главного цикла (троттлинг внутри),
+    // чтобы saveEventLog не читал Preferences из задач AsyncTCP/MQTT.
+    refreshLogFilterCache();
+
     // Валидация состояния реле
     validateRelayStates();
 
