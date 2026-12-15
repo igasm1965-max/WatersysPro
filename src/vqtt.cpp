@@ -230,6 +230,18 @@ static void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     return;
   }
 
+  // reboot — полная перезагрузка устройства (ESP.restart).
+  // Доступна в любом режиме; применяется в главном цикле (MQTT callback не
+  // трогает железо/реле напрямую).
+  if (cmd == "reboot") {
+    FLAGS_LOCK();
+    flags.rebootRequested = 1;
+    FLAGS_UNLOCK();
+    saveEventLog(LOG_INFO, EVENT_DEVICE_REBOOT, 0, SRC_MQTT);
+    Serial.println("[VQTT] Device reboot requested via MQTT");
+    return;
+  }
+
   // getlogs — принудительная публикация полного лога по запросу
   // Используется мобильным приложением при входе на экран логов
   if (cmd == "getlogs") {

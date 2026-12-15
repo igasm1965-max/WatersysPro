@@ -92,6 +92,7 @@ using SafeLCD = LiquidCrystal_I2C;
 #define EVENT_MQTT_CONNECTED 30          ///< Событие: восстановление связи с MQTT-брокером (param = простой в минутах)
 #define EVENT_WIFI_DISCONNECTED 31       ///< Событие: потеря подключения Wi-Fi (STA)
 #define EVENT_RESET_REASON 32            ///< Событие: причина последнего сброса (param = код esp_reset_reason)
+#define EVENT_DEVICE_REBOOT 33           ///< Событие: перезагрузка устройства по команде из Web/MQTT
 
 // ============ PREFERENCES KEYS ============
 #define PREF_KEY_LANG_EN "lang_en"  ///< bool: true=English output, false=Русский
@@ -309,8 +310,11 @@ void wdtReset();
 #define PREF_KEY_WIFI_PASS "wifi_pass"
 // Политика точки доступа: 1 = AP 192.168.4.1 включена всегда (сервисный доступ),
 // 0 = AP отключается после успешного подключения к внешней сети (режим экономии).
+// По умолчанию AP выключается после подключения к роутеру, чтобы точка доступа
+// не отображалась в сети и не мешала; сервисный AP-доступ поднимается заново
+// автоматически при потере связи с роутером (см. wifi_manager.cpp).
 #define PREF_KEY_AP_ALWAYS_ON "ap_always"
-#define DEFAULT_AP_ALWAYS_ON 1
+#define DEFAULT_AP_ALWAYS_ON 0
 
 // ============ MQTT PREFERENCES ============
 #define PREF_KEY_MQTT_ENABLED "mqtt_en"

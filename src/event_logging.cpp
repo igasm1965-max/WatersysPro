@@ -470,6 +470,7 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
       case EVENT_RUNTIME_RESTORE_REPEATED:
       case EVENT_WATER_RETREATMENT: return LOG_FILTER_STATECHANGE;
       case EVENT_RESET_REASON: return LOG_FILTER_STATECHANGE;
+      case EVENT_DEVICE_REBOOT: return LOG_FILTER_STATECHANGE;
       default: return 0;
     }
   };    
@@ -1188,6 +1189,7 @@ const char* getEventText(uint16_t eventCode) {
     case EVENT_TIMEZONE_CHANGED:   return "Timezone changed";
     case EVENT_WIFI_WEAK_SIGNAL:   return "Wi-Fi weak signal";
     case EVENT_RESET_REASON:       return "Reset reason";
+    case EVENT_DEVICE_REBOOT:      return "Device reboot";
     default:                       return "Unknown event";
   }
 }

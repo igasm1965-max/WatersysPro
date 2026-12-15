@@ -756,6 +756,17 @@ static void handleControl(AsyncWebServerRequest* request) {
     return;
   }
 
+  if (op == "reboot") {
+    // Полная перезагрузка устройства; выполняется в главном цикле
+    // (сначала фиксируется журнал на SD, затем ESP.restart()).
+    FLAGS_LOCK();
+    flags.rebootRequested = 1;
+    FLAGS_UNLOCK();
+    saveEventLog(LOG_INFO, EVENT_DEVICE_REBOOT, 0, SRC_WEB);
+    request->send(200, "text/plain", "ok");
+    return;
+  }
+
   if (op == "set_mode") {
     String mode = request->hasParam("mode") ? request->getParam("mode")->value() : "";
     uint16_t modeCode = 0;
@@ -914,6 +925,16 @@ void onWsEvent(AsyncWebSocket* serverWS, AsyncWebSocketClient* client, AwsEventT
           saveEventLog(LOG_INFO, EVENT_MENU_ACTION, 0, SRC_WEB);
           client->text("{\"responseTo\":\"control\",\"ok\":true,\"message\":\"ok\"}");
           sendStatusNow();
+          return;
+        }
+
+        if (sop == "reboot") {
+          // Полная перезагрузка устройства; выполняется в главном цикле.
+          FLAGS_LOCK();
+          flags.rebootRequested = 1;
+          FLAGS_UNLOCK();
+          saveEventLog(LOG_INFO, EVENT_DEVICE_REBOOT, 0, SRC_WEB);
+          client->text("{\"responseTo\":\"control\",\"ok\":true,\"message\":\"rebooting\"}");
           return;
         }
 

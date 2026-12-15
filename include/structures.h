@@ -168,6 +168,7 @@ struct SystemFlags {
   uint8_t resetEmergencyRequested : 1;  ///< Запрос сброса аварии из Web/MQTT (обрабатывает главный цикл)
   uint8_t exportLogsRequested : 1;      ///< Запрос экспорта логов на SD из Web (обрабатывает главный цикл)
   uint8_t pruneLogsRequested : 1;       ///< Запрос очистки старых логов из Web (обрабатывает главный цикл)
+  uint8_t rebootRequested : 1;          ///< Запрос перезагрузки устройства из Web/MQTT (обрабатывает главный цикл)
   
   // Байт 4: состояния реле (битовая маска)
   uint8_t relayStates;  ///< Состояния всех 6 реле (биты 0-5)

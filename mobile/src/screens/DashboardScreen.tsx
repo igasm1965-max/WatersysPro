@@ -137,6 +137,36 @@ export default function DashboardScreen() {
     MqttService.publish('reset_emergency', '1');
   };
 
+  // Принудительный рестарт автоматики с начала цикла (только авто-режим, вне аварии)
+  const restartCycle = () => {
+    if (!mqttConnected) { alert('Нет подключения к MQTT брокеру.'); return; }
+    if (status?.control_mode === 'manual') {
+      alert('Рестарт цикла доступен только в автоматическом режиме.');
+      return;
+    }
+    Alert.alert(
+      'Рестарт цикла',
+      'Перезапустить цикл автоматики с начала?',
+      [
+        { text: 'Отмена', style: 'cancel' },
+        { text: 'Перезапустить', onPress: () => MqttService.publish('restart_cycle', '1') },
+      ],
+    );
+  };
+
+  // Полная перезагрузка устройства (ESP.restart на стороне прошивки)
+  const rebootDevice = () => {
+    if (!mqttConnected) { alert('Нет подключения к MQTT брокеру.'); return; }
+    Alert.alert(
+      'Перезапуск устройства',
+      'Устройство будет перезагружено. Связь прервётся примерно на 10 секунд.',
+      [
+        { text: 'Отмена', style: 'cancel' },
+        { text: 'Перезапустить', style: 'destructive', onPress: () => MqttService.publish('reboot', '1') },
+      ],
+    );
+  };
+
   if (loading) return (
     <View style={styles.centered}>
       <ActivityIndicator size="large" />
@@ -278,6 +308,26 @@ export default function DashboardScreen() {
 
       <Card style={styles.card}>
         <Card.Content>
+          <Title>Управление устройством</Title>
+          <Paragraph style={styles.bottomGap}>
+            Рестарт цикла — перезапуск автоматики с начала. Перезапуск устройства — полная перезагрузка ESP32.
+          </Paragraph>
+          <Button mode="contained" onPress={restartCycle} style={styles.actionButton}>
+            Рестарт цикла
+          </Button>
+          <Button
+            mode="outlined"
+            onPress={rebootDevice}
+            textColor={colors.danger}
+            style={styles.actionButton}
+          >
+            Перезапуск устройства
+          </Button>
+        </Card.Content>
+      </Card>
+
+      <Card style={styles.card}>
+        <Card.Content>
           <Title>Управление реле</Title>
           <Paragraph style={styles.bottomGap}>Кнопки как в веб-интерфейсе (toggle ON/OFF).</Paragraph>
           <View style={styles.relayGrid}>
@@ -362,6 +412,7 @@ const styles = StyleSheet.create({
   stateNote: { marginTop: 8, fontSize: 11, color: colors.textFaint, textAlign: 'center' },
   splitRow: { flexDirection: 'row', justifyContent: 'space-between' },
   halfWidth: { width: '48%' },
+  actionButton: { marginTop: 8 },
   relayGrid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between' },
   relayButton: { marginBottom: 10, width: '48%' },
   emergencyCard: { backgroundColor: colors.dangerBg },

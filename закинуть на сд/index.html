@@ -925,6 +925,7 @@
                   <button id="modeManualBtn" class="btn-soft btn-sm" onclick="setMode('manual')">Ручной</button>
                   <button id="modeAutoBtn" class="btn-soft btn-sm" onclick="setMode('auto')">Автомат</button>
                   <button id="restartCycleBtn" class="btn-soft btn-sm" onclick="restartCycle()">Рестарт цикла</button>
+                  <button id="rebootDeviceBtn" class="btn-soft btn-sm" onclick="rebootDevice()">Перезапуск устройства</button>
                 </div>
                 <div id="modeStatus" class="hint-text">Режим: неизвестен</div>
                 <div id="modeLockHint" class="hint-text"></div>
@@ -2129,6 +2130,27 @@
       .catch(function(e){
         console.warn('restartCycle error', e);
         setUiMessage('Ошибка рестарта цикла');
+      });
+  }
+
+  // Полная перезагрузка устройства (ESP.restart на стороне прошивки)
+  function rebootDevice(){
+    if (!confirm('Перезапустить устройство? Связь прервётся примерно на 10 секунд.')) return;
+
+    if (wsClient && wsClient.readyState === WebSocket.OPEN) {
+      wsClient.send(JSON.stringify({type:'control', op:'reboot'}));
+      setUiMessage('Команда перезагрузки отправлена');
+      return;
+    }
+
+    fetch('/control?op=reboot')
+      .then(function(r){
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        setUiMessage('Устройство перезагружается…');
+      })
+      .catch(function(e){
+        console.warn('rebootDevice error', e);
+        setUiMessage('Ошибка перезагрузки устройства');
       });
   }
 

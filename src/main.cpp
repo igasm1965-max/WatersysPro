@@ -638,6 +638,24 @@ void loopESP32() {
         pruneEventLogs(pruneDays * 86400UL);
     }
 
+    // Отложенная полная перезагрузка устройства, запрошенная из Web UI или MQTT.
+    // Выполняется в главном цикле (не в сетевых задачах AsyncTCP/MQTT), чтобы
+    // безопасно зафиксировать журнал на SD и не трогать железо из чужих потоков.
+    bool rebootRequested = false;
+    FLAGS_LOCK();
+    if (flags.rebootRequested) {
+        flags.rebootRequested = 0;
+        rebootRequested = true;
+    }
+    FLAGS_UNLOCK();
+    if (rebootRequested) {
+        Serial.println("[MAIN] Device reboot requested via Web/MQTT");
+        // Фиксируем буфер журнала на SD перед перезагрузкой, затем reboot.
+        flushEventLogsToSD(true);
+        delay(200);
+        ESP.restart();
+    }
+
     // Обработка аварийного режима
     if (flags.emergencyMode) {
         handleEmergency();
