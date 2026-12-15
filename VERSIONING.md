@@ -1,7 +1,7 @@
 # Version Management Guidelines
 
 ## Current Version
-**v1.6.1** (2026-12-11)
+**v1.6.3** (2026-12-15)
 
 ## Versioning Scheme
 This project uses [Semantic Versioning](https://semver.org/):

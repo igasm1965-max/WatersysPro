@@ -1,6 +1,6 @@
 # Поддержка microSD (SPI) — интеграция
 
-Версия: **1.6.1**. Документ относится к прошивке ESP32.
+Версия: **1.6.3**. Документ относится к прошивке ESP32.
 
 ## Кратко
 
@@ -42,10 +42,11 @@ flowchart TD
     D -- да --> E[SdLockGuard]
     E --> F[буфер строк в ОЗУ]
     F --> G[flush пакетом: порог ~1 КБ или 5 с]
-    H[exportLogsToSD по флагу] --> I[копия в logs/events-YYYYMMDD-HHMMSS.log]
-    I --> J[truncate events.log]
-    K[pruneEventLogs] --> L[deleteOldEventLogs RAM]
-    K --> M[поиск events-* в корне и logs/]
+    G --> H[append в /logs/log-NNNN.txt]
+    H --> I[авто-ротация при LOG_FILE_ROTATE_BYTES]
+    J[exportLogsToSD по флагу] --> K[rotateEventLogFile -> log-NNNN+1]
+    L[pruneEventLogs] --> M[deleteOldEventLogs: фильтрация активного файла построчно]
+    L --> N[pruneOldLogFiles: ретеншн LOG_FILE_MAX_FILES]
 ```
 
 ## Файлы на SD-карте
@@ -58,9 +59,15 @@ flowchart TD
 
 Runtime-файлы, создаваемые прошивкой:
 
-- `/events.log` — активный журнал событий (текст, построчно).
-- `/logs/events-YYYYMMDD-HHMMSS.log` — архивы журнала (создаются при экспорте,
-  имя уникально по времени; при совпадении добавляется суффикс).
+- `/logs/log-NNNN.txt` — активный журнал событий (текст, построчно; активный =
+  максимальный номер). Первая строка — заголовок с датой создания; номер хранится
+  в NVS и согласуется с каталогом при старте.
+- `/logs/log-NNNN.txt` (старшие номера) — архивы журнала: создаются автоматически
+  при превышении `LOG_FILE_ROTATE_BYTES` и при экспорте (`exportLogsToSD()`);
+  хранятся последние `LOG_FILE_MAX_FILES` файлов (активный не удаляется).
+- `/events.log` — legacy-журнал старой схемы: при первом старте переносится в
+  `/logs/log-0001.txt`; если новая схема уже существует, сохраняется как
+  `/events.log.bak` (не удаляется молча).
 - `/wdt_stats.bin` — бинарная статистика watchdog.
 - `/sd_test.txt` — тестовый файл, пишется при монтировании.
 
@@ -93,7 +100,10 @@ Runtime-файлы, создаваемые прошивкой:
 
 ## Веб-API для работы с SD
 
-- `GET /api/sd_files` — JSON-массив имён файлов на карте.
+- `GET /api/sd_files` — JSON-объект `{"files":[...], "count":N, "sd":0|1, "root":0|1, "logs":0|1}`.
+  При проблеме добавляется `"error":"no_sd"` (карта не смонтирована) или
+  `"error":"busy"` (SD-мьютекс занят дольше 3 с). Каталоги в корне пропускаются,
+  записи из `/logs` помечаются префиксом `logs/`.
 - `GET /api/sd_file?name=<имя>` — скачивание файла (защита от `..`); отдаётся чанками,
   каждый read под мьютексом SD.
 - `POST /api/sd_files` с телом `{token:<админ>, action:"delete", name:"..."}` — удаление файла.
