@@ -87,6 +87,27 @@ static bool sendStaticResource(AsyncWebServerRequest* request,
   return false;
 }
 
+// Экранирует строку для безопасной вставки в JSON-строку (кавычки, слэши,
+// управляющие символы). Имена файлов на SD могут содержать пробелы и тире.
+static String jsonEscape(const String& in) {
+  String o;
+  o.reserve(in.length() + 8);
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    switch (c) {
+      case '"':  o += "\\\""; break;
+      case '\\': o += "\\\\"; break;
+      case '\n': o += "\\n"; break;
+      case '\r': o += "\\r"; break;
+      case '\t': o += "\\t"; break;
+      default:
+        if ((uint8_t)c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", (unsigned)c); o += b; }
+        else o += c;
+    }
+  }
+  return o;
+}
+
 
 static void broadcastStatus();
 static void webMonitorPeriodic();
@@ -1384,67 +1405,88 @@ void initWebServer() {
   server.on("/api/sd_files", HTTP_GET, [](AsyncWebServerRequest* request) {
     extern bool sdPresent;
     int count = 0;
+    bool rootOk = false;
+    bool logsOk = false;
+    const char* err = nullptr;
 
     // Build the JSON response manually to reduce memory pressure
     String out = "{\"files\": [";
     bool first = true;
 
-    if (sdPresent) {
-      // Сериализуем доступ к SD/SPI между задачами (главный цикл пишет логи)
+    if (!sdPresent) {
+      // Карта не смонтирована — отдаём явную причину вместо пустого списка.
+      err = "no_sd";
+    } else {
+      // Сериализуем доступ к SD/SPI между задачами (главный цикл пишет логи).
       SdLockGuard _sd;
-      WDT_RESET();
-      // open root of SD card; the mount point itself is "/sd" so we want
-      // the directory inside it, not a literal "/sd" subdirectory.
-      File root = SD.open("/");
-      if (root) {
-        File file = root.openNextFile();
-        while (file) {
-          String entry = String(file.name());
-          // strip leading mount prefix if present (e.g. "/sd/")
-          if (entry.startsWith("/sd/")) entry = entry.substring(4);
-          entry += " (" + String(file.size()) + " bytes)";
-          if (!first) out += ',';
-          first = false;
-          out += '"';
-          out += entry;
-          out += '"';
-          file.close();
-          count++;
-          WDT_RESET();
-          delay(1);
-          file = root.openNextFile();
-        }
-        root.close();
-      }
-
-      // Список файлов журнала в /logs (числовая схема log-NNNN.txt)
-      File logsDir = SD.open("/logs");
-      if (logsDir) {
-        File lf = logsDir.openNextFile();
-        while (lf) {
-          if (!lf.isDirectory()) {
-            String entry = String(lf.name());
-            if (entry.startsWith("/sd/")) entry = entry.substring(4);
-            entry += " (" + String(lf.size()) + " bytes)";
-            if (!first) out += ',';
-            first = false;
-            out += '"';
-            out += entry;
-            out += '"';
-            count++;
+      if (!_sd.locked) {
+        // Не удалось взять мьютекс SD за 3 с — не читаем SD без блокировки.
+        err = "busy";
+      } else {
+        WDT_RESET();
+        // Корень карты (mount point — "/").
+        File root = SD.open("/");
+        if (root) {
+          rootOk = true;
+          File file = root.openNextFile();
+          while (file) {
+            if (!file.isDirectory()) {
+              String entry = String(file.name());
+              if (entry.startsWith("/sd/")) entry = entry.substring(4);
+              entry += " (" + String(file.size()) + " bytes)";
+              if (!first) out += ',';
+              first = false;
+              out += '"';
+              out += jsonEscape(entry);
+              out += '"';
+              count++;
+            }
+            file.close();
+            WDT_RESET();
+            delay(1);
+            file = root.openNextFile();
           }
-          lf.close();
-          WDT_RESET();
-          delay(1);
-          lf = logsDir.openNextFile();
+          root.close();
         }
-        logsDir.close();
+
+        // Список файлов журнала в /logs (числовая схема log-NNNN.txt)
+        File logsDir = SD.open("/logs");
+        if (logsDir) {
+          logsOk = true;
+          File lf = logsDir.openNextFile();
+          while (lf) {
+            if (!lf.isDirectory()) {
+              String entry = String(lf.name());
+              if (entry.startsWith("/sd/")) entry = entry.substring(4);
+              if (entry.indexOf('/') < 0) entry = "logs/" + entry;
+              entry += " (" + String(lf.size()) + " bytes)";
+              if (!first) out += ',';
+              first = false;
+              out += '"';
+              out += jsonEscape(entry);
+              out += '"';
+              count++;
+            }
+            lf.close();
+            WDT_RESET();
+            delay(1);
+            lf = logsDir.openNextFile();
+          }
+          logsDir.close();
+        }
       }
     }
 
-    out += "]}"
-;
-    Serial.printf("[SD] /api/sd_files returned %d entries\n", count);
+    out += "]";
+    out += ",\"count\":";  out += String(count);
+    out += ",\"sd\":";     out += String(sdPresent ? 1 : 0);
+    out += ",\"root\":";   out += String(rootOk ? 1 : 0);
+    out += ",\"logs\":";   out += String(logsOk ? 1 : 0);
+    if (err) { out += ",\"error\":\""; out += err; out += "\""; }
+    out += "}";
+
+    Serial.printf("[SD] /api/sd_files sd=%d root=%d logs=%d entries=%d err=%s\n",
+                  sdPresent ? 1 : 0, rootOk ? 1 : 0, logsOk ? 1 : 0, count, err ? err : "-");
     request->send(200, "application/json", out);
   });
 

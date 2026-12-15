@@ -2016,7 +2016,15 @@
       try {
         const r = await fetch('/api/sd_files');
         const j = await r.json();
-        pre.innerText = j.files.join('\n');
+        if (j.error === 'no_sd') {
+          pre.innerText = 'SD card not present (sdPresent=0). Check the card and reboot.';
+        } else if (j.error === 'busy') {
+          pre.innerText = 'SD is busy, please retry in a moment.';
+        } else if (!j.files || j.files.length === 0) {
+          pre.innerText = 'No files on SD card (root=' + (j.root||0) + ', logs=' + (j.logs||0) + ').';
+        } else {
+          pre.innerText = j.files.join('\n');
+        }
         pre.style.display = 'block';
         sdListOpen = true;
       } catch(e){ console.warn('listSdFiles error', e); }
