@@ -58,6 +58,10 @@ static bool fallbackApActive = false;
 // Это единственный способ гарантировать стабильные beacon'ы точки доступа,
 // когда сохранённый роутер недоступен.
 static bool staSuspended = false;
+// apDisabledByPolicy — AP была намеренно погашена политикой экономии
+// (STA подключён, ap_always_on=0). checkAPHealth() НЕ должен поднимать её в этом
+// состоянии, иначе возникает бесконечный цикл старт/стоп AP (см. optimizeWiFiMode).
+static bool apDisabledByPolicy = false;
 static unsigned long staSuspendedSince = 0;
 static unsigned long lastDisconnectLogMs = 0;
 static unsigned long lastAPCheckTime = 0;
@@ -147,6 +151,7 @@ static bool startAP(const char *reason) {
   }
 
   apRunning = true;
+  apDisabledByPolicy = false;  // AP запущена явно — политика её не гасила
   lastAPRestartMs = millis();
   lastAPCheckTime = lastAPRestartMs;
   apRestartCount++;
@@ -217,6 +222,14 @@ static void checkAPHealth() {
   // Не трогаем AP, если к ней подключены клиенты — иначе разорвём их сессию.
   if (WiFi.softAPgetStationNum() > 0) {
     Serial.println("[WiFi] AP health: clients present, skip restart");
+    return;
+  }
+
+  // AP выключена НАМЕРЕННО политикой экономии (STA подключён, ap_always_on=0).
+  // Не поднимаем её: иначе checkAPHealth и optimizeWiFiMode образуют бесконечный
+  // цикл «Wi-Fi AP started → Settings changed» каждые ~30 с. При потере STA условие
+  // WiFi.status()!=WL_CONNECTED перестаёт выполняться, и AP поднимается штатно.
+  if (apDisabledByPolicy && WiFi.status() == WL_CONNECTED) {
     return;
   }
 
@@ -410,8 +423,10 @@ void initWifiManager() {
   cachedSsid = safeGet(PREF_KEY_WIFI_SSID, "");
   cachedPass = safeGet(PREF_KEY_WIFI_PASS, "");
 
-  // AP поднимается сразу и остаётся доступной на 192.168.4.1 всё время работы,
-  // в том числе во время фоновых попыток подключения к внешней сети.
+  // AP поднимается сразу (сервисный доступ 192.168.4.1 и первичная настройка),
+  // в том числе на время фоновых попыток подключения к внешней сети. После
+  // успешного STA-подключения при ap_always_on=0 она гасится политикой
+  // optimizeWiFiMode() и автоматически возвращается при потере связи с роутером.
   startAP("init");
 
   if (cachedSsid.length() > 0) {
@@ -443,6 +458,9 @@ static void optimizeWiFiMode() {
 
   bool apAlwaysOn = preferences.getBool(PREF_KEY_AP_ALWAYS_ON, DEFAULT_AP_ALWAYS_ON != 0);
   if (apAlwaysOn) {
+    // Политика «AP всегда включена»: AP должна работать постоянно. Сбрасываем
+    // флаг намеренного отключения, чтобы checkAPHealth мог её восстановить.
+    apDisabledByPolicy = false;
     if (!isApActive()) {
       Serial.println("[WiFi] AP always-on policy: AP is down, restoring");
       startAP("always-on-policy");
@@ -450,13 +468,16 @@ static void optimizeWiFiMode() {
     return;
   }
 
-  // Режим экономии: отключаем AP если STA подключён и нет клиентов AP
+  // Режим экономии: отключаем AP если STA подключён и нет клиентов AP.
+  // apDisabledByPolicy помечает, что AP выключена НАМЕРЕННО: иначе checkAPHealth
+  // тут же поднимет её заново и получится бесконечный цикл старт/стоп AP.
   if (WiFi.status() == WL_CONNECTED && WiFi.softAPgetStationNum() == 0) {
     if (WiFi.getMode() == WIFI_AP_STA) {
       WiFi.mode(WIFI_STA);
       apRunning = false;
+      apDisabledByPolicy = true;
       Serial.println("[WiFi] AP disabled by policy (ap_always_on=0), STA only mode");
-      saveEventLog(LOG_INFO, EVENT_SETTINGS_CHANGE, SETTING_GENERIC);
+      saveEventLog(LOG_INFO, EVENT_WIFI_AP_STOPPED, 0);
     }
   }
 }

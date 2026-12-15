@@ -308,26 +308,6 @@ export default function DashboardScreen() {
 
       <Card style={styles.card}>
         <Card.Content>
-          <Title>Управление устройством</Title>
-          <Paragraph style={styles.bottomGap}>
-            Рестарт цикла — перезапуск автоматики с начала. Перезапуск устройства — полная перезагрузка ESP32.
-          </Paragraph>
-          <Button mode="contained" onPress={restartCycle} style={styles.actionButton}>
-            Рестарт цикла
-          </Button>
-          <Button
-            mode="outlined"
-            onPress={rebootDevice}
-            textColor={colors.danger}
-            style={styles.actionButton}
-          >
-            Перезапуск устройства
-          </Button>
-        </Card.Content>
-      </Card>
-
-      <Card style={styles.card}>
-        <Card.Content>
           <Title>Управление реле</Title>
           <Paragraph style={styles.bottomGap}>Кнопки как в веб-интерфейсе (toggle ON/OFF).</Paragraph>
           <View style={styles.relayGrid}>
@@ -349,6 +329,26 @@ export default function DashboardScreen() {
               );
             })}
           </View>
+        </Card.Content>
+      </Card>
+
+      <Card style={styles.card}>
+        <Card.Content>
+          <Title>Управление устройством</Title>
+          <Paragraph style={styles.bottomGap}>
+            Рестарт цикла — перезапуск автоматики с начала. Перезапуск устройства — полная перезагрузка ESP32.
+          </Paragraph>
+          <Button mode="contained" onPress={restartCycle} style={styles.actionButton}>
+            Рестарт цикла
+          </Button>
+          <Button
+            mode="outlined"
+            onPress={rebootDevice}
+            textColor={colors.danger}
+            style={styles.actionButton}
+          >
+            Перезапуск устройства
+          </Button>
         </Card.Content>
       </Card>
 

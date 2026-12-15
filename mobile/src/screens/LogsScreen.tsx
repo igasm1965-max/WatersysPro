@@ -1,21 +1,88 @@
 /**
  * @file LogsScreen.tsx
- * @brief Экран логов устройства — v4.0 (убраны RAM/SD кнопки, исправлен скролл)
+ * @brief Экран логов устройства — v5.0 (фильтры по группам событий + цветные теги)
  *
- * Ключевые изменения относительно v3.x:
- * - Убран SegmentedButtons (MQTT/RAM/SD) — только MQTT
- * - Убран ScrollView, используется FlatList для производительности
- * - Добавлен авто-скролл к новым строкам
- * - Добавлена кнопка "↓ Вниз" при скролле вверх
+ * Изменения относительно v4.0:
+ * - Добавлена панель фильтров по группам событий (Автоматика/Сеть/Системные/Аварии)
+ *   по образцу веб-интерфейса (data/index.html, .logFilterChk / renderLogs)
+ * - Группа строки определяется по тегу [AUTO]/[NET]/[SYS]/[ALRM] (без тега → SYS)
+ * - Добавлена цветная подсветка группового тега в каждой строке
+ * - Фильтрация применяется и к потоковым событиям (onSingleEvent)
  *
+ * Ключевые особенности v4.0 (сохранены):
+ * - Только MQTT-источник логов
+ * - FlatList вместо ScrollView (производительность)
+ * - Авто-скролл к новым строкам + кнопка "↓ Вниз"
+ *
+ * @see data/index.html (функции logGroupOf/renderLogs)
  * @see plans/logs_complete_rewrite_v3_plan.md
  */
 
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { View, FlatList, Text, StyleSheet, Linking, Alert, TouchableOpacity } from 'react-native';
 import { Card, Title, Button, ActivityIndicator, Chip } from 'react-native-paper';
 import MqttService from '../services/mqttService';
 import { useAppContext } from '../context/AppContext';
+
+/** Группы событий журнала (совпадают с тегами прошивки и веб-интерфейсом). */
+type LogGroup = 'AUTO' | 'NET' | 'SYS' | 'ALRM';
+
+/**
+ * Описание групп для панели фильтров.
+ * Цвета соответствуют палитре веб-интерфейса (data/index.html: .tag-auto/.tag-net/
+ * .tag-sys/.tag-alrm), но взяты в более тёмном варианте для читаемости
+ * на светлом фоне мобильной темы.
+ */
+const LOG_GROUPS: { key: LogGroup; label: string; color: string }[] = [
+  { key: 'AUTO', label: 'Автоматика', color: '#0284c7' }, // web: #38bdf8
+  { key: 'NET', label: 'Сеть', color: '#059669' },        // web: #34d399
+  { key: 'SYS', label: 'Системные', color: '#64748b' },   // web: #cbd5e1
+  { key: 'ALRM', label: 'Аварии', color: '#dc2626' },     // web: #f87171
+];
+
+/** Быстрый доступ к цвету группы по её ключу. */
+const GROUP_COLORS: Record<LogGroup, string> = {
+  AUTO: '#0284c7',
+  NET: '#059669',
+  SYS: '#64748b',
+  ALRM: '#dc2626',
+};
+
+/** Регулярное выражение для поиска группового тега в строке журнала. */
+const TAG_RE = /\[(AUTO|NET|SYS|ALRM)\]/;
+
+/**
+ * Определяет группу строки журнала по тегу [AUTO]/[NET]/[SYS]/[ALRM].
+ * Без тега → SYS (как в веб-интерфейсе: logGroupOf).
+ */
+function logGroupOf(line: string): LogGroup {
+  if (line.indexOf('[AUTO]') !== -1) return 'AUTO';
+  if (line.indexOf('[NET]') !== -1) return 'NET';
+  if (line.indexOf('[ALRM]') !== -1) return 'ALRM';
+  return 'SYS';
+}
+
+/**
+ * Строка журнала с цветной подсветкой группового тега.
+ * Тег выделяется отдельным вложенным <Text> с цветом группы.
+ */
+const LogLine = memo(function LogLine({ text }: { text: string }) {
+  const m = TAG_RE.exec(text);
+  if (!m) {
+    return <Text style={styles.logText} selectable>{text}</Text>;
+  }
+  const tag = m[0]; // например "[NET]"
+  const group = m[1] as LogGroup;
+  const before = text.slice(0, m.index);
+  const after = text.slice(m.index + tag.length);
+  return (
+    <Text style={styles.logText} selectable>
+      {before}
+      <Text style={[styles.tag, { color: GROUP_COLORS[group] }]}>{tag}</Text>
+      {after}
+    </Text>
+  );
+});
 
 export default function LogsScreen() {
   // --- Состояния ---
@@ -24,6 +91,13 @@ export default function LogsScreen() {
   const [error, setError] = useState<string | null>(null);
   const [mqttConnected, setMqttConnected] = useState(false);
   const [showScrollDown, setShowScrollDown] = useState(false);
+  // Активные группы событий (все включены по умолчанию — как в веб-интерфейсе)
+  const [enabledGroups, setEnabledGroups] = useState<Record<LogGroup, boolean>>({
+    AUTO: true,
+    NET: true,
+    SYS: true,
+    ALRM: true,
+  });
 
   // --- Refs ---
   const flatListRef = useRef<FlatList>(null);
@@ -113,6 +187,11 @@ export default function LogsScreen() {
     flatListRef.current?.scrollToEnd({ animated: true });
   }, []);
 
+  // --- Переключение фильтра группы ---
+  const toggleGroup = useCallback((group: LogGroup) => {
+    setEnabledGroups((prev) => ({ ...prev, [group]: !prev[group] }));
+  }, []);
+
   // --- Открыть веб-интерфейс ---
   const openWebInterface = useCallback(() => {
     if (!deviceIp) {
@@ -143,17 +222,21 @@ export default function LogsScreen() {
     }
   }, []);
 
-  // --- Рендер строки лога ---
+  // --- Рендер строки лога (с цветной подсветкой тега) ---
   const renderLogItem = useCallback(
-    ({ item }: { item: string }) => (
-      <Text style={styles.logText} selectable>
-        {item}
-      </Text>
-    ),
+    ({ item }: { item: string }) => <LogLine text={item} />,
     []
   );
 
-  const keyExtractor = useCallback((item: string, index: number) => String(index), []);
+  const keyExtractor = useCallback((item: string, index: number) => `${index}-${item.length}`, []);
+
+  // --- Фильтрация списка по активным группам ---
+  // Вычисляется на каждом рендере (renderVersion меняется при приходе данных,
+  // enabledGroups — при переключении фильтров).
+  const allLines = logLinesRef.current;
+  const visibleLines = allLines.filter((line) => enabledGroups[logGroupOf(line)]);
+  const totalCount = allLines.length;
+  const visibleCount = visibleLines.length;
 
   return (
     <View style={styles.container}>
@@ -217,15 +300,45 @@ export default function LogsScreen() {
       {/* Список логов — FlatList для производительности */}
       {!loading && !error && (
         <View style={styles.logContainer}>
+          {/* Панель фильтров по группам событий (как в веб-интерфейсе) */}
+          <View style={styles.filterRow}>
+            {LOG_GROUPS.map((g) => {
+              const active = enabledGroups[g.key];
+              return (
+                <Chip
+                  key={g.key}
+                  selected={active}
+                  showSelectedCheck={false}
+                  onPress={() => toggleGroup(g.key)}
+                  style={[
+                    styles.filterChip,
+                    active && {
+                      backgroundColor: `${g.color}22`,
+                      borderColor: g.color,
+                    },
+                  ]}
+                  textStyle={[
+                    styles.filterChipText,
+                    { color: active ? g.color : '#9e9e9e' },
+                  ]}
+                >
+                  {g.label}
+                </Chip>
+              );
+            })}
+          </View>
+
           <View style={styles.logHeader}>
             <Title>События</Title>
             <Text style={styles.logLineCount}>
-              {logLinesRef.current.length} строк
+              {visibleCount === totalCount
+                ? `${totalCount} строк`
+                : `${visibleCount} из ${totalCount} строк`}
             </Text>
           </View>
           <FlatList
             ref={flatListRef}
-            data={logLinesRef.current}
+            data={visibleLines}
             keyExtractor={keyExtractor}
             renderItem={renderLogItem}
             style={styles.logScroll}
@@ -234,6 +347,9 @@ export default function LogsScreen() {
             windowSize={5}
             onScroll={handleScroll}
             scrollEventThrottle={100}
+            ListEmptyComponent={
+              <Text style={styles.emptyText}>Нет событий по выбранным фильтрам</Text>
+            }
           />
 
           {/* Плавающая кнопка "↓ Вниз" */}
@@ -273,6 +389,23 @@ const styles = StyleSheet.create({
   retryButton: { marginTop: 12 },
   loadingContainer: { alignItems: 'center', padding: 32 },
   loadingText: { marginTop: 12, color: '#666' },
+  // Панель фильтров
+  filterRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    marginBottom: 8,
+  },
+  filterChip: {
+    marginRight: 6,
+    marginBottom: 6,
+    backgroundColor: '#f0f0f0',
+    borderWidth: 1,
+    borderColor: '#e0e0e0',
+  },
+  filterChipText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
   logHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -295,6 +428,16 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 18,
     color: '#333',
+  },
+  // Цветной групповой тег [AUTO]/[NET]/[SYS]/[ALRM]
+  tag: {
+    fontWeight: '700',
+  },
+  emptyText: {
+    color: '#9e9e9e',
+    fontSize: 13,
+    textAlign: 'center',
+    marginTop: 16,
   },
   errorText: { color: '#c62828', fontSize: 14, lineHeight: 20 },
   refreshButton: { marginTop: 8 },

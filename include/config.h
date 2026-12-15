@@ -93,6 +93,7 @@ using SafeLCD = LiquidCrystal_I2C;
 #define EVENT_WIFI_DISCONNECTED 31       ///< Событие: потеря подключения Wi-Fi (STA)
 #define EVENT_RESET_REASON 32            ///< Событие: причина последнего сброса (param = код esp_reset_reason)
 #define EVENT_DEVICE_REBOOT 33           ///< Событие: перезагрузка устройства по команде из Web/MQTT
+#define EVENT_WIFI_AP_STOPPED 34         ///< Событие: Wi-Fi AP остановлена по политике экономии (STA подключён, ap_always_on=0)
 
 // ============ PREFERENCES KEYS ============
 #define PREF_KEY_LANG_EN "lang_en"  ///< bool: true=English output, false=Русский

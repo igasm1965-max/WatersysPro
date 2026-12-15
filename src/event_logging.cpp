@@ -459,6 +459,7 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
       case EVENT_FILTER_WASH_START: return LOG_FILTER_MANUAL;
       case EVENT_WIFI_CONNECTED: return LOG_FILTER_WIFI;
       case EVENT_WIFI_AP_STARTED: return LOG_FILTER_WIFI;
+      case EVENT_WIFI_AP_STOPPED: return LOG_FILTER_WIFI;
       case EVENT_WIFI_DISCONNECTED: return LOG_FILTER_WIFI;
       case EVENT_MQTT_CONNECTED: return LOG_FILTER_WIFI;
       case EVENT_MQTT_DISCONNECTED: return LOG_FILTER_WIFI;
@@ -1175,6 +1176,7 @@ const char* getEventText(uint16_t eventCode) {
                                   return "Repeated power-loss restores";
     case EVENT_WIFI_CONNECTED:     return "Wi-Fi connected";
     case EVENT_WIFI_AP_STARTED:    return "Wi-Fi AP started";
+    case EVENT_WIFI_AP_STOPPED:    return "Wi-Fi AP stopped";
     case EVENT_BACKWASH_DRY_RUN:   return "Backwash dry run detected";
     case EVENT_MQTT_DISCONNECTED:  return "MQTT disconnected";
     case EVENT_MQTT_CONNECTED:     return "MQTT connected";
@@ -1215,6 +1217,7 @@ EventCategory getEventCategory(uint8_t eventType) {
     case EVENT_WIFI_CONNECTED:
     case EVENT_WIFI_DISCONNECTED:
     case EVENT_WIFI_AP_STARTED:
+    case EVENT_WIFI_AP_STOPPED:
     case EVENT_WIFI_WEAK_SIGNAL:
     case EVENT_MQTT_CONNECTED:
     case EVENT_MQTT_DISCONNECTED:
