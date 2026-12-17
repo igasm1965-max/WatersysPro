@@ -1610,6 +1610,15 @@ void initWebServer() {
         });
     if (!response) { request->send(500, "text/plain", "Internal Server Error"); return; }
     response->addHeader("Access-Control-Allow-Origin", "*");
+    {
+      // Имя для скачивания = базовое имя файла журнала (log-NNNN.txt), чтобы
+      // браузер сохранял именно активный файл с SD, а не дефолтное имя.
+      String base = path;
+      int slash = base.lastIndexOf('/');
+      if (slash >= 0) base = base.substring(slash + 1);
+      response->addHeader("Content-Disposition",
+                          "attachment; filename=\"" + base + "\"");
+    }
     request->send(response);
   });
 
@@ -1670,8 +1679,9 @@ void initWebServer() {
       return;
     }
 
-    // Отдаём только последние 100 событий (см. EventLogTextStreamer)
-    auto streamer = std::make_shared<EventLogTextStreamer>(100);
+    // Отдаём последние LOG_WEB_VIEW_MAX_EVENTS событий (по умолчанию — весь
+    // ОЗУ-буфер). Полную историю с SD можно выгрузить через /api/active_log.
+    auto streamer = std::make_shared<EventLogTextStreamer>(LOG_WEB_VIEW_MAX_EVENTS);
     AsyncWebServerResponse* response = request->beginChunkedResponse(
         "text/plain; charset=utf-8",
         [streamer](uint8_t* buffer, size_t maxLen, size_t index) -> size_t {

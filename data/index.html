@@ -1098,7 +1098,8 @@
           </div>
           <div class="card-body">
             <div class="btn-row-wrap">
-              <button class="btn-outline btn-sm" onclick="downloadLogs()">Download logs</button>
+              <button class="btn-outline btn-sm" onclick="downloadLogs()">Download view</button>
+              <button class="btn-outline btn-sm" onclick="downloadActiveLog()">Download full SD log</button>
               <button class="btn-warning btn-sm" onclick="viewLogs()">View logs</button>
               <button class="btn-soft btn-sm" onclick="exportLogs()">Export to SD</button>
               <button class="btn-soft btn-sm" onclick="listSdFiles()">List SD files</button>
@@ -1918,6 +1919,34 @@
     } catch (e) {
       console.warn('downloadLogs error', e);
       const lm = document.getElementById('logMsg'); lm.innerText = 'Download failed'; setTimeout(()=>{ lm.innerText=''; }, 3000);
+    }
+  }
+
+  // Download the FULL active log file from the SD card (/logs/log-NNNN.txt).
+  // В отличие от downloadLogs() (отдаёт содержимое экрана из /logs.txt),
+  // эта функция скачивает реальный активный файл журнала с SD-карты целиком.
+  async function downloadActiveLog(){
+    try {
+      const r = await fetch('/api/active_log');
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const txt = await r.text();
+      // Имя файла: из Content-Disposition (log-NNNN.txt), иначе запасное имя.
+      let name = 'log-' + new Date().toISOString().slice(0,10) + '.txt';
+      const cd = r.headers.get('Content-Disposition');
+      const m = cd && cd.match(/filename=\"?([^\";]+)\"?/i);
+      if (m) name = m[1];
+      const blob = new Blob([txt], {type:'text/plain'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      console.warn('downloadActiveLog error', e);
+      const lm = document.getElementById('logMsg'); lm.innerText = 'Download full SD log failed (SD-карта?)'; setTimeout(()=>{ lm.innerText=''; }, 3000);
     }
   }
 

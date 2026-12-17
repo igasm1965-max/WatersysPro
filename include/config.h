@@ -94,6 +94,8 @@ using SafeLCD = LiquidCrystal_I2C;
 #define EVENT_RESET_REASON 32            ///< Событие: причина последнего сброса (param = код esp_reset_reason)
 #define EVENT_DEVICE_REBOOT 33           ///< Событие: перезагрузка устройства по команде из Web/MQTT
 #define EVENT_WIFI_AP_STOPPED 34         ///< Событие: Wi-Fi AP остановлена по политике экономии (STA подключён, ap_always_on=0)
+#define EVENT_SD_ERROR 35                ///< Событие: сбой/отключение SD-карты при записи журнала (param = число ошибок)
+#define EVENT_TIME_JUMP 36               ///< Событие: обнаружен скачок времени RTC (param = величина скачка, сек)
 
 // ============ PREFERENCES KEYS ============
 #define PREF_KEY_LANG_EN "lang_en"  ///< bool: true=English output, false=Русский
@@ -367,6 +369,9 @@ void wdtReset();
 #define PREF_KEY_LOG_FILE_INDEX "log_idx"       ///< u32: номер активного файла журнала
 #define LOG_FILE_ROTATE_BYTES (128UL * 1024UL)  ///< Порог размера активного файла для ротации
 #define LOG_FILE_MAX_FILES 30                   ///< Сколько последних файлов журнала хранить
+/// Сколько последних событий отдаёт веб-лог (/logs.txt). По умолчанию — весь
+/// ОЗУ-буфер (200). Полную историю с SD можно выгрузить через /api/active_log.
+#define LOG_WEB_VIEW_MAX_EVENTS EVENT_LOG_BUFFER_SIZE
 
 // ============ LOGGING FILTERS ============
 #define LOG_FILTER_WIFI           (1UL << 0)  ///< Wi-Fi/connect events

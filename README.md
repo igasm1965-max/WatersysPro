@@ -2,7 +2,7 @@
 
 WaterSysPro - это full-stack проект автоматизации водоочистки на базе прошивки ESP32, backend-сервиса Node.js и мобильного приложения React Native.
 
-![Версия](https://img.shields.io/badge/version-1.7.0-blue)
+![Версия](https://img.shields.io/badge/version-1.7.2-blue)
 ![Статус](https://img.shields.io/badge/status-active-brightgreen)
 ![Лицензия](https://img.shields.io/badge/license-MIT-green)
 
@@ -201,6 +201,7 @@ Backend предоставляет API-точки для внешних клие
 Полный указатель — [DOCUMENTATION_INDEX.md](DOCUMENTATION_INDEX.md). Ключевые документы:
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - архитектура системы
+- [docs/PINOUT_WIRING_RU.md](docs/PINOUT_WIRING_RU.md) - распиновка и подключение модулей к контроллеру
 - [CHANGELOG.md](CHANGELOG.md) - история версий (v1.7.0 → v1.0.0)
 - [plans/DEPLOY_INSTRUCTIONS.md](plans/DEPLOY_INSTRUCTIONS.md) - деплой на VPS и сборка APK
 - [docs/SD_INTEGRATION.md](docs/SD_INTEGRATION.md) - детали SD-интеграции
@@ -227,7 +228,7 @@ markdown встроен прямо в файл, локальные схемы �
 
 ## Текущее состояние
 
-- **Текущая версия: 1.7.0**
+- **Текущая версия: 1.7.2**
 - Проект финализирован: прошивка, backend и мобильное приложение работают.
 - v1.7.0: команды «Перезапуск устройства» (полная перезагрузка ESP32) и «Рестарт цикла» в Web/MQTT/мобильном приложении; AP гасится после подключения к роутеру (`ap_always_on=0`) и автоматически возвращается при потере STA, устранён бесконечный цикл старт/стоп AP (флаг `apDisabledByPolicy`, событие `EVENT_WIFI_AP_STOPPED`); мобильный экран журналов с фильтрами по группам событий `[AUTO]/[NET]/[SYS]/[ALRM]`.
 - v1.6.3: надёжность журнала событий по итогам ревью (окно дедупликации `EVENT_DEDUPE_WINDOW_MS`, устранена гонка создания мьютекса ОЗУ-буфера, копирование события по значению, блочная загрузка журнала, RAM-кэш фильтра логов, `.bak` для legacy-журнала); устойчивый `/api/sd_files` с явными ошибками `no_sd`/`busy` и диагностикой.

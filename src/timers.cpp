@@ -16,30 +16,46 @@
 
 // ============ ИНИЦИАЛИЗАЦИЯ RTC ============
 
-/// Инициализирует модуль RTC
+/// Инициализирует модуль RTC.
+/// ВАЖНО: при потере питания (севший аккумулятор DS3231) НЕ считаем время
+/// достоверным. Часы выставляем в приблизительное значение (время сборки),
+/// чтобы rtc.now() не возвращал мусор, но флаг flags.timeTrusted остаётся 0 до
+/// успешной синхронизации NTP. Это не даёт расписанию/ночному режиму «залипнуть»
+/// из-за неверного времени (см. isWithinSchedule/isNightMode).
 void initRTC() {
   extern RTC_DS3231 rtc;
   extern SystemFlags flags;
-  
+  extern void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param);
+  extern void flushEventLogsToSD(bool force);
+
   if (!rtc.begin()) {
     Serial.println("[ERROR] RTC initialization failed");
     flags.rtcInitialized = 0;
+    flags.timeTrusted = 0;
     return;
   }
-  
-  // Проверяем, потеряна ли дата/время
-  if (rtc.lostPower()) {
-    Serial.println("[WARNING] RTC lost power, setting to compile time");
+
+  bool lost = rtc.lostPower();
+
+  // RTC отвечает — rtc.now() теперь безопасен.
+  flags.rtcInitialized = 1;
+
+  if (lost) {
+    Serial.println("[WARNING] RTC lost power, setting approximate compile time "
+                   "(time untrusted until NTP)");
     rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
-    
-    // Логируем событие потери питания RTC
-    extern void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param);
-    extern void flushEventLogsToSD(bool force);
+    // Время недостоверно до синхронизации NTP.
+    flags.timeTrusted = 0;
+    // Логируем событие потери питания RTC. Метка берётся из уже выставленных
+    // часов — осмысленная дата, а не заглушка (раньше событие писалось ДО
+    // flags.rtcInitialized=1 и получало мусорную метку).
     saveEventLog(LOG_ERROR, EVENT_RTC_LOST_POWER, 0);
     flushEventLogsToSD(true);  // фиксируем критичное событие немедленно
+  } else {
+    // Питание не терялось — RTC сохранил ход, времени доверяем.
+    flags.timeTrusted = 1;
+    Serial.println("[INFO] RTC ok (power retained), time trusted");
   }
-  
-  flags.rtcInitialized = 1;
 }
 
 /// Устанавливает дату и время в RTC
@@ -105,6 +121,16 @@ void refreshRtcTimeCache() {
                     "(prev=%lu, now=%lu)\n",
                     (long long)actual, (long long)expected,
                     (unsigned long)rtcNowCacheSec, (unsigned long)nowSec);
+      // Фиксируем скачок времени в журнале (не чаще раза в 5 минут), чтобы
+      // коррекции NTP/TZ и сбои чтения RTC были видны в истории, а не только в Serial.
+      static unsigned long lastJumpLogMs = 0;
+      if (nowMs - lastJumpLogMs > 5UL * 60UL * 1000UL) {
+        lastJumpLogMs = nowMs;
+        extern void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param);
+        int64_t mag = diff;
+        if (mag > 65535) mag = 65535;
+        saveEventLog(LOG_WARNING, EVENT_TIME_JUMP, (uint16_t)mag);
+      }
     }
   }
 
@@ -331,9 +357,21 @@ bool ntpSyncLoop() {
     extern void adjustBackwashTimestamp(int64_t deltaSeconds);
     adjustBackwashTimestamp(rtcDelta);
 
+    // NTP — эталонный источник: время теперь достоверно.
+    extern SystemFlags flags;
+    flags.timeTrusted = 1;
+
     Serial.printf("[NTP] RTC updated with LOCAL time (delta=%+lld s, anchor shifted)\n",
                   (long long)rtcDelta);
     saveEventLog(LOG_INFO, EVENT_NTP_SYNC_SUCCESS, safetySettings.timeZoneOffset + 128);
+
+    // Большая коррекция (например, после сброса RTC из-за севшей батарейки) —
+    // отдельное событие, чтобы величина правки была видна в журнале.
+    if (rtcDelta > 30 || rtcDelta < -30) {
+      int64_t mag = rtcDelta < 0 ? -rtcDelta : rtcDelta;
+      if (mag > 65535) mag = 65535;
+      saveEventLog(LOG_WARNING, EVENT_TIME_JUMP, (uint16_t)mag);
+    }
 
     ntpSyncActive = false;
     return true;

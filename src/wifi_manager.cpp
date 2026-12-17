@@ -160,7 +160,14 @@ static bool startAP(const char *reason) {
                 apName.c_str(),
                 WiFi.softAPIP().toString().c_str(),
                 lastApRestartReason);
-  saveEventLog(LOG_INFO, EVENT_WIFI_AP_STARTED, 0);
+  // Не спамим журнал при частых рестартах AP (например, в цикле переподключения):
+  // событие пишем не чаще раза в 60 с, иначе частые старты AP забивают историю.
+  static unsigned long lastApStartedLogMs = 0;
+  unsigned long apNowMs = millis();
+  if (lastApStartedLogMs == 0 || apNowMs - lastApStartedLogMs >= 60000UL) {
+    lastApStartedLogMs = apNowMs;
+    saveEventLog(LOG_INFO, EVENT_WIFI_AP_STARTED, 0);
+  }
 
   // AP-only режим сохраняет прежнюю семантику WIFI_IDLE для веб-интерфейса.
   // Во время попыток STA состояние не перетираем.
@@ -605,6 +612,14 @@ void loopWifiManager() {
 }
 
 void wifi_setCredentials(const String &ssid, const String &pass) {
+  // Идемпотентность: если креды не изменились, НЕ перезапускаем STA-подключение и
+  // НЕ пишем событие. Иначе повторная отправка тех же настроек из UI/приложения
+  // каждые ~30 с вызывала цикл «Wi-Fi AP started → Settings changed» (спам журнала,
+  // лишние сбросы радио и износ NVS).
+  if (cachedSsid.length() > 0 && ssid == cachedSsid && pass == cachedPass) {
+    Serial.println("[WiFi] setCredentials: unchanged, skipping");
+    return;
+  }
   // persist and start connect sequence
   preferences.putString(PREF_KEY_WIFI_SSID, ssid);
   preferences.putString(PREF_KEY_WIFI_PASS, pass);
@@ -621,6 +636,11 @@ void wifi_setCredentials(const String &ssid, const String &pass) {
 }
 
 void wifi_clearCredentials() {
+  // Идемпотентность: если креды уже пусты — не повторяем AP-only переход и не спамим.
+  if (cachedSsid.length() == 0) {
+    Serial.println("[WiFi] clearCredentials: already empty, skipping");
+    return;
+  }
   preferences.remove(PREF_KEY_WIFI_SSID);
   preferences.remove(PREF_KEY_WIFI_PASS);
   cachedSsid = "";

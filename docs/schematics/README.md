@@ -1,6 +1,10 @@
 # WaterSysPro — Электросхемы
 
-Набор графических электрических схем (SVG) для проекта WaterSysPro. Все схемы созданы на основе распиновки из [`include/config.h`](../../include/config.h:216).
+Набор графических электрических схем (SVG) для проекта WaterSysPro. Все схемы созданы на основе распиновки из [`include/config.h`](../../include/config.h:253).
+
+> 📋 Подробные таблицы распиновки и подключения всех модулей к контроллеру
+> (реле, HC-SR04, I2C, энкодер, SD-карта) — в отдельном документе
+> [`docs/PINOUT_WIRING_RU.md`](../PINOUT_WIRING_RU.md).
 
 ## 📋 Список схем
 
@@ -58,10 +62,11 @@
 
 ## 🔗 Ссылки
 
-- Исходный код распиновки: [`include/config.h`](../../include/config.h:216)
+- Подробная распиновка и подключение модулей: [`docs/PINOUT_WIRING_RU.md`](../PINOUT_WIRING_RU.md)
+- Исходный код распиновки: [`include/config.h`](../../include/config.h:253)
 - План создания схем: [`plans/archive/create_electrical_schematics_plan.md`](../../plans/archive/create_electrical_schematics_plan.md)
 - Документация SD-карты: [`docs/SD_INTEGRATION.md`](../../docs/SD_INTEGRATION.md)
 
 ---
 
-*WaterSysPro v1.7.0 — Схемы созданы на основе актуальной распиновки из config.h*
+*WaterSysPro v1.7.2 — Схемы созданы на основе актуальной распиновки из config.h*

@@ -7,12 +7,12 @@
 ## 🏠 Корневые документы
 
 - **[README.md](README.md)** — единый канонический обзор проекта (русский): возможности, быстрый старт, структура, настройка
-- **[CHANGELOG.md](CHANGELOG.md)** — история изменений (v1.7.0 → v1.0.0)
+- **[CHANGELOG.md](CHANGELOG.md)** — история изменений (v1.7.2 → v1.0.0)
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — архитектура системы и статус компонентов
 - **[VERSIONING.md](VERSIONING.md)** — управление версиями и соглашение о коммитах
 - **[NTP_SYNC_IMPLEMENTATION.md](NTP_SYNC_IMPLEMENTATION.md)** — синхронизация времени через NTP
 - **[LICENSE](LICENSE)** — лицензия MIT
-- **[VERSION](VERSION)** — текущая версия (1.7.0)
+- **[VERSION](VERSION)** — текущая версия (1.7.2)
 
 ---
 
@@ -36,6 +36,7 @@
 - **[docs/NOTIFICATIONS_SETUP_RU.md](docs/NOTIFICATIONS_SETUP_RU.md)** — настройка уведомлений (Telegram / MAX / SMS)
 - **[docs/LOG_AND_NOTIFICATION_MESSAGES_RU.md](docs/LOG_AND_NOTIFICATION_MESSAGES_RU.md)** — справочник всех сообщений журнала (web/Android) и уведомлений
 - **[docs/PRODUCTION_RELEASE_CHECKLIST.md](docs/PRODUCTION_RELEASE_CHECKLIST.md)** — pre-release чек-лист
+- **[docs/PINOUT_WIRING_RU.md](docs/PINOUT_WIRING_RU.md)** — распиновка и подключение модулей к контроллеру (подробные таблицы GPIO)
 - **docs/schematics/** — электрические схемы и распиновка
 - **docs/app/index.html** — документация как отдельное mini-app
 - **docs/app/docs.manifest.json** — манифест списка документов для viewer
@@ -99,11 +100,12 @@
 - **Архитектура** → [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **Настройка уведомлений** → [docs/NOTIFICATIONS_SETUP_RU.md](docs/NOTIFICATIONS_SETUP_RU.md)
 - **Справочник сообщений журнала и уведомлений** → [docs/LOG_AND_NOTIFICATION_MESSAGES_RU.md](docs/LOG_AND_NOTIFICATION_MESSAGES_RU.md)
+- **Распиновка и подключение модулей** → [docs/PINOUT_WIRING_RU.md](docs/PINOUT_WIRING_RU.md)
 - **Проблемы с WiFi** → [plans/wifi_troubleshooting_guide.md](plans/wifi_troubleshooting_guide.md)
 
 ---
 
-## 💾 Версия: 1.7.0
+## 💾 Версия: 1.7.2
 
 - **Статус:** ✅ Финализирован
 - **Стек:** ESP32 (C++/PlatformIO) + Node.js/Express + React Native/Expo

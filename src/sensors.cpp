@@ -147,6 +147,9 @@ bool isWithinSchedule() {
     extern byte scheduleEnd[3];
 
     if (!flags.scheduleEnabled || !flags.rtcInitialized) return true;
+    // Недостоверное время (RTC терял питание, NTP ещё не синхронизировал):
+    // расписание не применяем, чтобы не блокировать работу из-за неверных часов.
+    if (!flags.timeTrusted) return true;
 
     DateTime now = rtc.now();
     int currentTimeInMinutes = now.hour() * 60 + now.minute();
@@ -184,6 +187,9 @@ bool isNightMode() {
     extern byte nightModeEnd[2];
 
     if (!flags.nightModeEnabled || !flags.rtcInitialized) return false;
+    // Недостоверное время — ночной режим не применяем (иначе возможна
+    // бесконечная «ночная пауза» из-за сбитых часов).
+    if (!flags.timeTrusted) return false;
 
     DateTime now = rtc.now();
     int currentTimeInMinutes = now.hour() * 60 + now.minute();

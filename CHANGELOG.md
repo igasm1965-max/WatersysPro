@@ -1,5 +1,21 @@
 # История изменений
 
+## [1.7.2] - 2026-12-17
+
+### Добавлено
+- **Событие сбоя SD** [`EVENT_SD_ERROR`](include/config.h): журнал больше не «молчит» при отключении карты по ошибкам записи — [`reportSdFailure()`](src/event_logging.cpp) фиксирует событие в ОЗУ-кольце и MQTT.
+- **Событие скачка времени RTC** [`EVENT_TIME_JUMP`](include/config.h): пишется при расхождении часов с ожидаемым ходом ([`refreshRtcTimeCache()`](src/timers.cpp)) и при большой коррекции по NTP ([`ntpSyncLoop()`](src/timers.cpp)).
+- **Флаг достоверности времени** `SystemFlags::timeTrusted` ([`include/structures.h`](include/structures.h)).
+
+### Изменено
+- **Веб-лог показывает весь ОЗУ-буфер** вместо последних 100 событий ([`LOG_WEB_VIEW_MAX_EVENTS`](include/config.h), [`web_server.cpp`](src/web_server.cpp)); полную историю с SD отдаёт `/api/active_log`.
+- **Разделены кнопки скачивания логов в веб-интерфейсе.** Вместо одной «Download logs» (скачивала содержимое экрана из `/logs.txt`) теперь две: «Download view» — текущий вид из ОЗУ-кольца, и «Download full SD log» — реальный активный файл журнала с карты (`/api/active_log`, имя `log-NNNN.txt`). Серверный обработчик `/api/active_log` теперь отдаёт заголовок `Content-Disposition` с именем файла.
+
+### Исправлено
+- **Потеря питания RTC больше не даёт ложных решений по расписанию/ночи.** [`initRTC()`](src/timers.cpp) при `lostPower()` помечает время недостоверным (`timeTrusted=0`) до синхронизации NTP и логирует `RTC lost power` с осмысленной меткой (раньше событие писалось до `flags.rtcInitialized=1` и получало мусорную метку `01.01.2178`). [`isWithinSchedule()`](src/sensors.cpp) и [`isNightMode()`](src/sensors.cpp) при недостоверном времени не применяют расписание и ночной режим — система не «залипает» в ночной паузе из-за сбитых часов.
+- **Неперсистируемые события.** [`mapEventToBit()`](src/event_logging.cpp) теперь пишет на SD `EVENT_MENU_ACTION`, `EVENT_NTP_SYNC_SUCCESS/FAILED`, `EVENT_TIMEZONE_CHANGED`, `EVENT_WIFI_WEAK_SIGNAL`, сухой ход насосов/промывки, `EVENT_STATS_CLEAR` — удалённые рестарты цикла и синхронизации NTP больше не теряются из истории.
+- **Устранён цикл спама `Wi-Fi AP started → Settings changed`.** [`wifi_setCredentials()`](src/wifi_manager.cpp) и [`wifi_clearCredentials()`](src/wifi_manager.cpp) стали идемпотентными (повторная отправка тех же кред не перезапускает STA и не пишет событие); журнал рестартов AP в [`startAP()`](src/wifi_manager.cpp) троттлится до раза в 60 с.
+
 ## [1.7.0] - 2026-12-15
 
 ### Добавлено

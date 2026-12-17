@@ -35,6 +35,8 @@ static bool logsOnSD() {
 // forward declarations
 static const char* getLogSourceString(LogSource src);
 static int formatLogLine(const EventLog& e, int seconds, char* buf, size_t n);
+// Определена ниже; нужна для логирования сбоя SD из flushEventLogsToSD().
+void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param);
 
 // ============ ЗАЩИТА ОЗУ-БУФЕРА ЖУРНАЛА ============
 // saveEventLog() вызывается из главного цикла, задачи AsyncTCP (web) и
@@ -254,6 +256,18 @@ static unsigned long sdLogLastFlushMs = 0;                   // время по�
 static int sdLogWriteErrors = 0;                             // счётчик ошибок подряд
 static const int SD_LOG_MAX_ERRORS = 3;                      // после — отключаем SD
 
+// Флаг: событие о сбое SD уже записано (не спамим журнал при каждом сбое).
+static bool s_sdErrorReported = false;
+
+/// Пишет в журнал событие о сбое/отключении SD-карты (однократно на эпизод).
+/// ВАЖНО: вызывать ПОСЛЕ перевода sdPresent=false, чтобы запись не пыталась снова
+/// лезть на карту (logsOnSD() уже вернёт false) и не было рекурсии во flush.
+static void reportSdFailure(int errCount) {
+  if (s_sdErrorReported) return;
+  s_sdErrorReported = true;
+  saveEventLog(LOG_ERROR, EVENT_SD_ERROR, (uint16_t)errCount);
+}
+
 /// Принудительная ротация журнала: текущий активный файл становится архивом,
 /// создаётся новый с инкрементированным номером. Возвращает true при успехе.
 bool rotateEventLogFile() {
@@ -325,7 +339,11 @@ void flushEventLogsToSD(bool force) {
   if (!ensureActiveLogFile()) {
     sdLogWriteErrors++;
     Serial.printf("[ERROR] Failed to ensure active log file (err %d)\n", sdLogWriteErrors);
-    if (sdLogWriteErrors >= SD_LOG_MAX_ERRORS) { sdPresent = false; sdLogBuffer = ""; }
+    if (sdLogWriteErrors >= SD_LOG_MAX_ERRORS) {
+      sdPresent = false;
+      sdLogBuffer = "";
+      reportSdFailure(sdLogWriteErrors);
+    }
     return;
   }
 
@@ -355,6 +373,7 @@ void flushEventLogsToSD(bool force) {
     sdPresent = false;
     sdLogBuffer = "";
     Serial.println("[SD] too many errors, disabling SD");
+    reportSdFailure(sdLogWriteErrors);
   }
 }
 
@@ -472,6 +491,21 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
       case EVENT_WATER_RETREATMENT: return LOG_FILTER_STATECHANGE;
       case EVENT_RESET_REASON: return LOG_FILTER_STATECHANGE;
       case EVENT_DEVICE_REBOOT: return LOG_FILTER_STATECHANGE;
+      // Действия в меню и удалённые команды (рестарт цикла и т.п.) — сохраняем
+      // в журнал как ручные операции, иначе они не доживают до истории на SD.
+      case EVENT_MENU_ACTION: return LOG_FILTER_MANUAL;
+      // Синхронизация времени, часовой пояс и слабый сигнал — сетевые события.
+      case EVENT_NTP_SYNC_SUCCESS:
+      case EVENT_NTP_SYNC_FAILED:
+      case EVENT_TIMEZONE_CHANGED:
+      case EVENT_WIFI_WEAK_SIGNAL: return LOG_FILTER_WIFI;
+      // Сухой ход насосов/промывки — привязаны к датчикам уровня/давления.
+      case EVENT_PUMP1_DRYRUN:
+      case EVENT_PUMP2_DRYRUN:
+      case EVENT_BACKWASH_DRY_RUN: return LOG_FILTER_SENSOR;
+      case EVENT_STATS_CLEAR: return LOG_FILTER_SETTINGS;
+      case EVENT_SD_ERROR: return LOG_FILTER_ERRORS;
+      case EVENT_TIME_JUMP: return LOG_FILTER_WIFI;
       default: return 0;
     }
   };    
@@ -1192,6 +1226,8 @@ const char* getEventText(uint16_t eventCode) {
     case EVENT_WIFI_WEAK_SIGNAL:   return "Wi-Fi weak signal";
     case EVENT_RESET_REASON:       return "Reset reason";
     case EVENT_DEVICE_REBOOT:      return "Device reboot";
+    case EVENT_SD_ERROR:           return "SD card error";
+    case EVENT_TIME_JUMP:          return "Time jump detected";
     default:                       return "Unknown event";
   }
 }
