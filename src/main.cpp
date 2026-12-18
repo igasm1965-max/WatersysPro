@@ -361,6 +361,9 @@ void setup() {
                             // Инициализируем RTC до модулей, которые логируют события
                             // (предотвращает crash при rtc.now())
     initRTC();
+    // Посев системного времени ESP32 из RTC: делает time()/localtime() валидными
+    // даже без сети (NTP затем лишь уточнит значение). Не перезаписывает RTC.
+    seedSystemTimeFromRTC();
     initWifiManager();
     initWebServer();
     // VQTT (MQTT) client initialization - will connect when Wi-Fi is available
@@ -578,6 +581,10 @@ void loopESP32() {
     loopVQTT();
     loopStartTime = millis();
 #endif
+
+    // Периодические задачи времени: NVS-чекпойнт (раз в час) и ресинхронизация NTP.
+    // Вынесено за #ifdef ENABLE_WIFI — запись чекпойнта нужна и без Wi-Fi.
+    timeServiceLoop();
 
     // Обработка меню
     if (flags.inMenu) {

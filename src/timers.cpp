@@ -13,6 +13,20 @@
 #include <rom/rtc.h>
 #include <time.h>
 #include <sys/time.h>
+#include "esp_sntp.h"   // SNTP: колбэк подтверждения синхронизации (см. ntpSyncLoop)
+
+// ============ ПЕРСИСТЕНТНЫЙ ЧЕКПОЙНТ ВРЕМЕНИ (NVS) ============
+// Последнее ДОВЕРЕННОЕ локальное время (unix, как в RTC). Обновляется раз в час
+// из главного цикла (timeServiceLoop). Используется для грубого посева часов при
+// потере питания RTC (вместо времени компиляции прошивки) и для sanity-check RTC.
+static uint32_t loadTimeCheckpoint() {
+  extern Preferences preferences;
+  return preferences.getULong(PREF_KEY_TIME_CHECKPOINT, 0);
+}
+static void storeTimeCheckpoint(uint32_t localSec) {
+  extern Preferences preferences;
+  preferences.putULong(PREF_KEY_TIME_CHECKPOINT, localSec);
+}
 
 // ============ ИНИЦИАЛИЗАЦИЯ RTC ============
 
@@ -41,20 +55,42 @@ void initRTC() {
   flags.rtcInitialized = 1;
 
   if (lost) {
-    Serial.println("[WARNING] RTC lost power, setting approximate compile time "
-                   "(time untrusted until NTP)");
-    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+    // Питание RTC терялось (севший/отсутствующий аккумулятор DS3231). Вместо
+    // времени компиляции прошивки (фиксированная дата, со временем безнадёжно
+    // устаревает) пытаемся восстановить последнее ДОВЕРЕННОЕ время из NVS-чекпойнта.
+    // Время всё равно недостоверно до синхронизации NTP.
+    uint32_t chk = loadTimeCheckpoint();
+    if (chk > 0) {
+      rtc.adjust(DateTime(chk));
+      Serial.println("[WARNING] RTC lost power, restored from NVS checkpoint "
+                     "(time untrusted until NTP)");
+      saveEventLog(LOG_WARNING, EVENT_TIME_CHECKPOINT_RESTORED, 0);
+    } else {
+      Serial.println("[WARNING] RTC lost power, setting approximate compile time "
+                     "(no checkpoint, time untrusted until NTP)");
+      rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+    }
     // Время недостоверно до синхронизации NTP.
     flags.timeTrusted = 0;
     // Логируем событие потери питания RTC. Метка берётся из уже выставленных
-    // часов — осмысленная дата, а не заглушка (раньше событие писалось ДО
-    // flags.rtcInitialized=1 и получало мусорную метку).
+    // часов — осмысленная дата, а не заглушка.
     saveEventLog(LOG_ERROR, EVENT_RTC_LOST_POWER, 0);
     flushEventLogsToSD(true);  // фиксируем критичное событие немедленно
   } else {
-    // Питание не терялось — RTC сохранил ход, времени доверяем.
-    flags.timeTrusted = 1;
-    Serial.println("[INFO] RTC ok (power retained), time trusted");
+    // Питание не терялось — сверяем RTC с NVS-чекпойнтом (sanity-check): RTC не
+    // может быть «раньше» последнего доверенного времени. Если это так, подозреваем
+    // сбой/подделку модуля и не доверяем времени до синхронизации NTP.
+    uint32_t chk = loadTimeCheckpoint();
+    uint32_t rtcNow = rtc.now().unixtime();
+    if (chk > 0 && (int64_t)rtcNow + (int64_t)RTC_SANITY_BACKWARD_TOLERANCE_S < (int64_t)chk) {
+      Serial.printf("[WARNING] RTC sanity fail: rtc=%lu < checkpoint=%lu — time untrusted\n",
+                    (unsigned long)rtcNow, (unsigned long)chk);
+      flags.timeTrusted = 0;
+      saveEventLog(LOG_WARNING, EVENT_RTC_SANITY_FAIL, 0);
+    } else {
+      flags.timeTrusted = 1;
+      Serial.println("[INFO] RTC ok (power retained), time trusted");
+    }
   }
 }
 
@@ -134,6 +170,44 @@ void refreshRtcTimeCache() {
     }
   }
 
+  // --- Диагностика расхождения источников времени (Serial, раз в 60 с) ---
+  // Сравниваем ход трёх источников: точного DS3231 (nowSec), системного времени
+  // ESP32 (time(), между синхронизациями SNTP идёт на RC-генераторе) и millis().
+  // Дельты rtc/sys сравнимы — у них постоянная разница на величину часового
+  // пояса. После исправления ложной синхронизации RTC пишется только по
+  // подтверждённому NTP, а time() правится SNTP раз в час, поэтому РОСТ поля
+  // cumDrift со временем = реальный аппаратный дрейф модуля DS3231; если же
+  // «уезжает» espSys — виноват внутренний RC-генератор ESP32.
+  {
+    static unsigned long lastDiagMs = 0;
+    static uint32_t lastDiagRtcSec = 0;
+    static int64_t lastDiagSysSec = 0;
+    static int64_t cumDriftSec = 0;  // накопленный уход с первой валидной отметки
+    time_t sysSec = time(nullptr);
+    if (lastDiagMs == 0) {
+      lastDiagMs = nowMs;
+      lastDiagRtcSec = nowSec;
+      lastDiagSysSec = (int64_t)sysSec;
+    } else if (nowMs - lastDiagMs >= 60000UL) {
+      // Дельта считается только если системное время ESP32 было и остаётся
+      // валидным: до первой синхронизации SNTP time()==0, тогда просто
+      // перебазируемся — иначе первая строка печатает гигантский мусор.
+      if (lastDiagSysSec > 24 * 3600 && (int64_t)sysSec > 24 * 3600) {
+        int64_t rtcDelta = (int64_t)nowSec - (int64_t)lastDiagRtcSec;
+        int64_t sysDelta = (int64_t)sysSec - lastDiagSysSec;
+        int64_t msDelta  = (int64_t)((nowMs - lastDiagMs) / 1000UL);
+        cumDriftSec += (rtcDelta - sysDelta);
+        Serial.printf("[TIME_DIAG] ds3231=%lu espSys=%lld deltas(s): ds3231=%lld espSys=%lld millis=%lld drift/min=%lld cumDrift=%lld\n",
+                      (unsigned long)nowSec, (long long)sysSec,
+                      (long long)rtcDelta, (long long)sysDelta, (long long)msDelta,
+                      (long long)(rtcDelta - sysDelta), (long long)cumDriftSec);
+      }
+      lastDiagMs = nowMs;
+      lastDiagRtcSec = nowSec;
+      lastDiagSysSec = (int64_t)sysSec;
+    }
+  }
+
   rtcNowCacheSec = nowSec;
   rtcNowCacheValid = true;
   rtcCacheLastMs = nowMs;
@@ -142,6 +216,79 @@ void refreshRtcTimeCache() {
 /// Текущее RTC-время (unix, сек) из кэша главного цикла. 0 — кэш ещё не готов.
 uint32_t getRtcNowCached() {
   return rtcNowCacheValid ? rtcNowCacheSec : 0;
+}
+
+// ============ ДИСЦИПЛИНА ВРЕМЕНИ (NTP / RTC / NVS-чекпойнт) ============
+
+uint32_t getCurrentTimeLocalSec() {
+  return getRtcNowCached();
+}
+
+uint32_t getCurrentTimeUtc() {
+  uint32_t local = getRtcNowCached();
+  if (local == 0) return 0;
+  extern SafetySettings safetySettings;
+  int64_t utc = (int64_t)local - (int64_t)safetySettings.timeZoneOffset * 3600;
+  return (utc > 0) ? (uint32_t)utc : 0;
+}
+
+bool isTimeTrusted() {
+  extern SystemFlags flags;
+  return flags.timeTrusted != 0;
+}
+
+/// Посев системного времени ESP32 из RTC (локальное -> UTC) при старте.
+void seedSystemTimeFromRTC() {
+  extern RTC_DS3231 rtc;
+  extern SystemFlags flags;
+  extern SafetySettings safetySettings;
+  if (!flags.rtcInitialized) {
+    Serial.println("[TIME] Seed skipped: RTC not initialized");
+    return;
+  }
+  if (!flags.timeTrusted) {
+    Serial.println("[TIME] Seed skipped: RTC time not trusted (will seed after NTP)");
+    return;
+  }
+  DateTime local = rtc.now();
+  time_t utc = (time_t)((int64_t)local.unixtime() - (int64_t)safetySettings.timeZoneOffset * 3600);
+  struct timeval tv;
+  tv.tv_sec = utc;
+  tv.tv_usec = 0;
+  settimeofday(&tv, nullptr);
+  struct tm utcTm = *gmtime(&utc);
+  Serial.printf("[TIME] System time seeded from RTC: UTC %04d-%02d-%02d %02d:%02d:%02d (TZ %+d)\n",
+                utcTm.tm_year + 1900, utcTm.tm_mon + 1, utcTm.tm_mday,
+                utcTm.tm_hour, utcTm.tm_min, utcTm.tm_sec,
+                safetySettings.timeZoneOffset);
+}
+
+/// Периодические задачи времени из главного цикла.
+void timeServiceLoop() {
+  extern SystemFlags flags;
+  unsigned long nowMs = millis();
+
+  // 1) NVS-чекпойнт последнего доверенного времени (раз в час, только когда время
+  //    достоверно). Служит резервом для посева часов при потере питания RTC.
+  static unsigned long lastChkMs = 0;
+  if (flags.rtcInitialized && flags.timeTrusted) {
+    uint32_t localSec = getRtcNowCached();
+    if (localSec != 0 && (lastChkMs == 0 || (nowMs - lastChkMs) >= TIME_CHECKPOINT_INTERVAL_MS)) {
+      storeTimeCheckpoint(localSec);
+      lastChkMs = nowMs;
+    }
+  }
+
+#ifdef ENABLE_WIFI
+  // 2) Периодическая ресинхронизация NTP, даже без переподключения Wi-Fi, чтобы
+  //    эталонная коррекция не зависела только от события GOT_IP.
+  static unsigned long lastResyncMs = 0;
+  if (lastResyncMs == 0) lastResyncMs = nowMs;
+  if (WiFi.status() == WL_CONNECTED && (nowMs - lastResyncMs) >= NTP_RESYNC_INTERVAL_MS) {
+    syncTimeWithNTP();
+    lastResyncMs = nowMs;
+  }
+#endif
 }
 
 /// Возвращает true, если время истекло с момента startTime
@@ -258,6 +405,20 @@ static unsigned int ntpSyncPolls = 0;
 static const unsigned long NTP_SYNC_POLL_MS = 500;
 static const unsigned long NTP_SYNC_TIMEOUT_MS = 30000;
 
+// Признак, что SNTP в ТЕКУЩЕЙ сессии РЕАЛЬНО получил ответ от сервера.
+// Без него нельзя считать синхронизацию успешной: time() остаётся > 24ч после
+// прошлой синхронизации и между обновлениями SNTP дрейфует на внутреннем
+// RC-генераторе ESP32 (RC_SLOW_CLK, единицы %). Из-за этого повторная сессия
+// (например, после переподключения Wi-Fi) «успешно» завершалась на первом же
+// опросе и перезаписывала точный DS3231 дрейфующим временем ESP32.
+static volatile bool ntpSessionSynced = false;
+
+/// Колбэк SNTP: вызывается после фактического получения времени от сервера.
+static void ntpSyncNotificationCb(struct timeval* tv) {
+  (void)tv;
+  ntpSessionSynced = true;
+}
+
 /// Синхронизирует время с NTP сервером после подключения WiFi
 void syncTimeWithNTP() {
   extern SafetySettings safetySettings;
@@ -282,6 +443,12 @@ void syncTimeWithNTP() {
   }
 
   Serial.printf("[NTP] Using timezone: %s\n", tzString);
+
+  // Сбрасываем признак синхронизации ДО настройки: успехом этой сессии будет
+  // только фактический ответ SNTP (см. ntpSyncNotificationCb), а не устаревшее
+  // системное время ESP32 от прошлой сессии.
+  ntpSessionSynced = false;
+  esp_sntp_set_time_sync_notification_cb(ntpSyncNotificationCb);
 
   // Настраиваем динамический часовой пояс с NTP серверами
   configTzTime(tzString, "pool.ntp.org", "time.nist.gov", "time.google.com");
@@ -311,7 +478,10 @@ bool ntpSyncLoop() {
 
   time_t nowUtc = time(nullptr);  // UTC время из NTP
 
-  if (nowUtc > 24 * 3600) {
+  // Успех — только если SNTP в ЭТОЙ сессии реально ответил (ntpSessionSynced) и
+  // время валидно. Иначе time() могло быть унаследовано от прошлой сессии и уже
+  // «уехать» на RC-генераторе — такую перезапись RTC делать нельзя.
+  if (ntpSessionSynced && nowUtc > 24 * 3600) {
     // Время успешно синхронизировано
     // nowUtc содержит UTC время
     struct tm timeinfo_utc = *gmtime(&nowUtc);  // UTC

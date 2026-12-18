@@ -80,3 +80,67 @@ flowchart LR
 
 ## 7. Документация
 - Обновить разделы: логирование и персистентность на SD, достоверность времени, дневной/ночной режим, восстановление после сбоя питания.
+- [x] Справочник сообщений [`docs/LOG_AND_NOTIFICATION_MESSAGES_RU.md`](../docs/LOG_AND_NOTIFICATION_MESSAGES_RU.md) актуализирован (2026-12-17): добавлены события 33–36 (`EVENT_DEVICE_REBOOT`, `EVENT_WIFI_AP_STOPPED`, `EVENT_SD_ERROR`, `EVENT_TIME_JUMP`), полный список кодов настроек, новый раздел «Фильтры журнала (`LOG_FILTER`)» с маппингом `mapEventToBit()`, строка дедупликации `(previous event repeated N times)` и окно веб-просмотра `LOG_WEB_VIEW_MAX_EVENTS`.
+
+## 8. Дрейф времени RTC: ложная «успешная» NTP-синхронизация (2026-12-18)
+
+### 8.1. Симптом
+Часы устройства на LCD (экран F.Wash info — время DS3231) отстают от эталона на
+десятки минут за ~12 часов. Это ≈2.5% (≈25 000 ppm) — невозможно для настоящего
+DS3231 с TCXO (±2 ppm); такой ход характерен для RC-генератора.
+
+### 8.2. Диагноз
+- Веб-часы ([`updateClock()`](../data/index.html)) и часы приложения
+  ([`Clock.tsx`](../mobile/src/components/Clock.tsx)) показывают время
+  **браузера/телефона**, а не устройства — независимого перекрёстного контроля нет.
+- Настенное время устройства ведёт DS3231, но его перезаписывает
+  [`ntpSyncLoop()`](../src/timers.cpp): успех определялся условием
+  `time(nullptr) > 24*3600`. После первой синхронизации `time()` остаётся валидным
+  и между обновлениями SNTP дрейфует на внутреннем RC-генераторе ESP32. Повторная
+  сессия (переподключение Wi-Fi → `GOT_IP`) «успешно» завершалась на первом опросе
+  и писала в RTC дрейфующее время ESP32.
+
+### 8.3. Внесённые изменения
+- [`src/timers.cpp`](../src/timers.cpp): колбэк SNTP
+  [`ntpSyncNotificationCb()`](../src/timers.cpp) + флаг `ntpSessionSynced` — RTC
+  перезаписывается только при фактическом подтверждении синхронизации
+  (`esp_sntp_set_time_sync_notification_cb`), иначе сессия истекает по таймауту
+  без правки RTC.
+- [`src/timers.cpp`](../src/timers.cpp): периодический Serial-лог `[TIME_DIAG]`
+  (раз в 60 с) с дельтами DS3231 / `time()` / `millis()` и расхождением
+  `drift(ds3231-espSys)`.
+- Документация: [`NTP_SYNC_IMPLEMENTATION.md`](../NTP_SYNC_IMPLEMENTATION.md) —
+  разделы об исправлении и о том, где какие часы показываются.
+
+### 8.4. Остаётся (аппаратное/поле)
+- Проверить подлинность модуля RTC (I2C 0x68, регистр температуры DS3231 0x11/0x12).
+- Измерить реальный ход DS3231 против эталона за 30–60 мин (по логу `[TIME_DIAG]`).
+- Собрать журнал: наличие `NTP sync success/failed`, `RTC lost power`,
+  `Time jump detected`, `RTC ok (power retained)`.
+
+## 9. Гибридная модель времени: NTP + RTC + NVS-чекпойнт (2026-12-18)
+
+Статус: **реализовано (сборка зелёная), требуется проверка на устройстве**.
+
+### 9.1. Модель
+- **NTP** — авторитетный эталон-корректор (при `GOT_IP` и раз в 6 ч).
+- **DS3231 RTC** — непрерывный хранитель настенного времени (LCD/журнал/период).
+- **Системное время ESP32** — зеркало: сеется из RTC при старте, уточняется NTP.
+- **NVS-чекпойнт** — резерв на случай потери питания RTC (запись раз в час).
+
+### 9.2. Внесённые изменения
+- [`include/config.h`](../include/config.h): `PREF_KEY_TIME_CHECKPOINT`, `TIME_CHECKPOINT_INTERVAL_MS`,
+  `NTP_RESYNC_INTERVAL_MS`, `RTC_SANITY_BACKWARD_TOLERANCE_S`; события
+  `EVENT_TIME_CHECKPOINT_RESTORED` (37), `EVENT_RTC_SANITY_FAIL` (38).
+- [`src/timers.cpp`](../src/timers.cpp): чекпойнт (`loadTimeCheckpoint`/`storeTimeCheckpoint`),
+  восстановление часов из чекпойнта и sanity-check в [`initRTC()`](../src/timers.cpp),
+  [`seedSystemTimeFromRTC()`](../src/timers.cpp), [`timeServiceLoop()`](../src/timers.cpp),
+  аксессоры [`getCurrentTimeLocalSec()`](../src/timers.cpp)/[`getCurrentTimeUtc()`](../src/timers.cpp)/[`isTimeTrusted()`](../src/timers.cpp).
+- [`src/main.cpp`](../src/main.cpp): вызов `seedSystemTimeFromRTC()` после `initRTC()` и `timeServiceLoop()` в главном цикле.
+- [`src/event_logging.cpp`](../src/event_logging.cpp): новые события в `mapEventToBit()` и [`getEventText()`](../src/event_logging.cpp).
+- Документация: [`NTP_SYNC_IMPLEMENTATION.md`](../NTP_SYNC_IMPLEMENTATION.md),
+  [`docs/LOG_AND_NOTIFICATION_MESSAGES_RU.md`](../docs/LOG_AND_NOTIFICATION_MESSAGES_RU.md), [`CHANGELOG.md`](../CHANGELOG.md).
+
+### 9.3. Остаётся (поле)
+- Проверить на устройстве: посев системного времени офлайн, восстановление из чекпойнта при снятии батарейки RTC, отсутствие ложных `EVENT_RTC_SANITY_FAIL`.
+- Измерить `cumDrift` за 24 ч как приёмочный критерий точности модуля.

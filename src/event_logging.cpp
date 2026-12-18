@@ -491,6 +491,11 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
       case EVENT_WATER_RETREATMENT: return LOG_FILTER_STATECHANGE;
       case EVENT_RESET_REASON: return LOG_FILTER_STATECHANGE;
       case EVENT_DEVICE_REBOOT: return LOG_FILTER_STATECHANGE;
+      // Локальное OTA-обновление прошивки (веб/SD) — системное событие
+      // жизненного цикла; пишем на SD, чтобы факт обновления сохранялся.
+      case EVENT_FIRMWARE_UPDATE_START:
+      case EVENT_FIRMWARE_UPDATE_SUCCESS:
+      case EVENT_FIRMWARE_UPDATE_FAIL: return LOG_FILTER_STATECHANGE;
       // Действия в меню и удалённые команды (рестарт цикла и т.п.) — сохраняем
       // в журнал как ручные операции, иначе они не доживают до истории на SD.
       case EVENT_MENU_ACTION: return LOG_FILTER_MANUAL;
@@ -506,6 +511,8 @@ void saveEventLog(LogLevel level, uint8_t eventType, uint16_t param, uint16_t ad
       case EVENT_STATS_CLEAR: return LOG_FILTER_SETTINGS;
       case EVENT_SD_ERROR: return LOG_FILTER_ERRORS;
       case EVENT_TIME_JUMP: return LOG_FILTER_WIFI;
+      case EVENT_TIME_CHECKPOINT_RESTORED: return LOG_FILTER_STATECHANGE;
+      case EVENT_RTC_SANITY_FAIL: return LOG_FILTER_ERRORS;
       default: return 0;
     }
   };    
@@ -1228,6 +1235,12 @@ const char* getEventText(uint16_t eventCode) {
     case EVENT_DEVICE_REBOOT:      return "Device reboot";
     case EVENT_SD_ERROR:           return "SD card error";
     case EVENT_TIME_JUMP:          return "Time jump detected";
+    case EVENT_TIME_CHECKPOINT_RESTORED: return "Time restored from checkpoint";
+    case EVENT_RTC_SANITY_FAIL:    return "RTC sanity check failed";
+    // Локальное OTA-обновление прошивки (веб/SD)
+    case EVENT_FIRMWARE_UPDATE_START:   return "Firmware update started";
+    case EVENT_FIRMWARE_UPDATE_SUCCESS: return "Firmware update success";
+    case EVENT_FIRMWARE_UPDATE_FAIL:    return "Firmware update failed";
     default:                       return "Unknown event";
   }
 }
@@ -1487,6 +1500,21 @@ void getSettingDescription(uint8_t settingType, char* buffer, uint8_t size) {
     case SETTING_TANK1_MAX: text = "Tank1 Max"; break;
     case SETTING_TANK2_MIN: text = "Tank2 Min"; break;
     case SETTING_TANK2_MAX: text = "Tank2 Max"; break;
+    case SETTING_SCHEDULE_START:  text = "Schedule Start"; break;
+    case SETTING_SCHEDULE_END:    text = "Schedule End"; break;
+    case SETTING_SCHEDULE_TOGGLE: text = "Schedule"; break;
+    case SETTING_NIGHT_START:     text = "Night Start"; break;
+    case SETTING_NIGHT_END:       text = "Night End"; break;
+    case SETTING_NIGHT_TOGGLE:    text = "Night Mode"; break;
+    case SETTING_RTC_DATE:        text = "RTC Date"; break;
+    case SETTING_RTC_TIME:        text = "RTC Time"; break;
+    case SETTING_TIMER_FILLING:   text = "Filling"; break;
+    case SETTING_TIMER_FILTRATION:text = "Filtration"; break;
+    case SETTING_PUMP_DRY_TIMEOUT:text = "Pump Dry Timeout"; break;
+    case SETTING_PUMP_MIN_DELTA:  text = "Pump Min Delta"; break;
+    case SETTING_PUMP_DRY_CONSEC: text = "Pump Dry Checks"; break;
+    case SETTING_WATCHDOG_TOGGLE: text = "Watchdog"; break;
+    case SETTING_TIMER_BACKWASH:  text = "Backwash"; break;
     default: text = "Unknown"; break;
   }
   strncpy(buffer, text, size - 1);

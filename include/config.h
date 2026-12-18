@@ -96,6 +96,8 @@ using SafeLCD = LiquidCrystal_I2C;
 #define EVENT_WIFI_AP_STOPPED 34         ///< Событие: Wi-Fi AP остановлена по политике экономии (STA подключён, ap_always_on=0)
 #define EVENT_SD_ERROR 35                ///< Событие: сбой/отключение SD-карты при записи журнала (param = число ошибок)
 #define EVENT_TIME_JUMP 36               ///< Событие: обнаружен скачок времени RTC (param = величина скачка, сек)
+#define EVENT_TIME_CHECKPOINT_RESTORED 37 ///< Событие: часы восстановлены из NVS-чекпойнта после потери питания RTC
+#define EVENT_RTC_SANITY_FAIL 38          ///< Событие: RTC противоречит NVS-чекпойнту (подозрение на сбой/подделку модуля)
 
 // ============ PREFERENCES KEYS ============
 #define PREF_KEY_LANG_EN "lang_en"  ///< bool: true=English output, false=Русский
@@ -124,6 +126,18 @@ using SafeLCD = LiquidCrystal_I2C;
 #define RT_RESTORE_WARN_THRESHOLD 3      ///< После N восстановлений подряд пишем предупреждение
 #define RT_STATE_SAVE_MIN_INTERVAL_MS 3000UL   ///< Антидребезг записи чекпоинта
 #define RT_STATE_PERIODIC_SAVE_MS 300000UL     ///< Страховочная запись раз в 5 минут
+
+// ============ ДИСЦИПЛИНА ВРЕМЕНИ (NTP / RTC / NVS-чекпойнт) ============
+// NTP — авторитетный эталон-корректор. DS3231 — непрерывный хранитель
+// настенного времени (LCD/журнал/период промывки). Системное время ESP32 —
+// зеркало: сеется из RTC при старте (работает офлайн) и выправляется от NTP.
+// NVS-чекпойнт — резерв: последнее доверенное локальное время, обновляется раз
+// в час; используется для грубого посева часов при потере питания RTC и как
+// sanity-check (RTC не может быть «раньше» последнего доверенного времени).
+#define PREF_KEY_TIME_CHECKPOINT "time_chk"     ///< u32: последнее доверенное локальное время (unix, как в RTC)
+#define TIME_CHECKPOINT_INTERVAL_MS (60UL * 60UL * 1000UL)   ///< Период записи NVS-чекпойнта (1 час)
+#define NTP_RESYNC_INTERVAL_MS (6UL * 60UL * 60UL * 1000UL)  ///< Периодическая ресинхронизация NTP (6 часов)
+#define RTC_SANITY_BACKWARD_TOLERANCE_S 60UL    ///< Допустимое отставание RTC от чекпойнта (сек) до подозрения на сбой
 
 // ============ ИНФОРМАЦИОННЫЕ ЭКРАНЫ ГЛАВНОГО ДИСПЛЕЯ ============
 /// Количество страниц информационного режима главного дисплея (inFilterWashInfo):
