@@ -21,6 +21,8 @@ static const unsigned long STA_RETRY_AFTER_SUSPEND_MS = 300000; ///< Повто�
 
 static const unsigned long AP_CHECK_INTERVAL_MS = 30000;        ///< Период проверки живости AP
 static const unsigned long AP_RESTART_MIN_INTERVAL_MS = 300000; ///< Не чаще 1 рестарта AP в 5 минут при "залипшем" интерфейсе
+static const unsigned long AP_POLICY_CHECK_INTERVAL_MS = 3000;  ///< Период страховочной проверки политики AP (основное гашение — по событию STA)
+static const unsigned long AP_POLICY_FLAP_GUARD_MS = 5000;      ///< Окно подавления восстановления AP после гашения по политике (защита от дребезга)
 
 // Convenience wrapper that only calls getString when the key
 // actually exists; this prevents the Preferences library from
@@ -66,6 +68,9 @@ static unsigned long staSuspendedSince = 0;
 static unsigned long lastDisconnectLogMs = 0;
 static unsigned long lastAPCheckTime = 0;
 static unsigned long lastAPRestartMs = 0;
+// Момент последнего гашения AP по политике — для защиты от «эха» переключения
+// режима радио (AP+STA → STA), которое не должно поднимать AP заново.
+static unsigned long lastApPolicyStopMs = 0;
 static unsigned int apRestartCount = 0;
 static const char *lastApRestartReason = "none";
 // Запрос на восстановление AP из обработчика событий Wi-Fi
@@ -411,8 +416,15 @@ static void registerStaEventHandlers() {
     // Сбрасываем флаг attemptInProgress чтобы loopWifiManager мог запланировать новую попытку
     attemptInProgress = false;
     lastAttemptEndMs = millis();
-    // Просим loopWifiManager восстановить AP (нельзя вызывать softAP из колбэка)
-    apRecoveryRequested = true;
+    // Просим loopWifiManager восстановить AP (нельзя вызывать softAP из колбэка).
+    // Исключение: отключение сразу после гашения AP по политике — это «эхо»
+    // переключения режима радио (AP+STA → STA), а не потеря роутера. Не поднимаем
+    // AP в этом окне, иначе получаем цикл старт/стоп AP.
+    if (apDisabledByPolicy && (millis() - lastApPolicyStopMs) < AP_POLICY_FLAP_GUARD_MS) {
+      Serial.println("[WiFi] STA disconnect right after policy AP stop - recovery suppressed");
+    } else {
+      apRecoveryRequested = true;
+    }
   }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 }
 
@@ -445,6 +457,73 @@ void initWifiManager() {
 }
 
 /**
+ * @brief Гасит точку доступа по политике экономии (STA подключён, ap_always_on=0).
+ *
+ * Единая точка гашения AP: вызывается и по событию успешного подключения STA
+ * (мгновенно, без ожидания таймера), и периодической страховочной проверкой
+ * optimizeWiFiMode(). Гасит AP ТОЛЬКО когда это безопасно: STA подключён, к AP не
+ * подключено ни одного клиента (иначе разорвём его сессию) и включён режим
+ * экономии (ap_always_on=0). При verbose=true пишет в Serial причину, по которой AP
+ * оставлена включённой, — чтобы вопрос «почему AP не выключилась» был виден в логе.
+ *
+ * @param reason  Причина вызова (для журнала/диагностики)
+ * @param verbose Логировать ли причину пропуска (для событийного вызова — да,
+ *                для частой периодической проверки — нет)
+ * @return true если AP была погашена этим вызовом
+ */
+static bool disableApByPolicy(const char *reason, bool verbose) {
+  // AP уже не активна — выходим сразу, без чтения NVS (функция вызывается часто).
+  if (!isApActive()) {
+    return false;
+  }
+
+  // Режим «AP всегда включена» — политика экономии не применяется.
+  bool apAlwaysOn = preferences.getBool(PREF_KEY_AP_ALWAYS_ON, DEFAULT_AP_ALWAYS_ON != 0);
+  if (apAlwaysOn) {
+    if (verbose) {
+      Serial.println("[WiFi] AP policy: ap_always_on=1, AP stays up");
+    }
+    return false;
+  }
+
+  // Нет подключения к роутеру — AP нужна как сервисный доступ 192.168.4.1.
+  if (WiFi.status() != WL_CONNECTED) {
+    if (verbose) {
+      Serial.printf("[WiFi] AP policy: STA not connected (status=%d), AP stays up\n",
+                    (int)WiFi.status());
+    }
+    return false;
+  }
+
+  // К AP подключены клиенты — не рвём их сессию.
+  int clients = WiFi.softAPgetStationNum();
+  if (clients > 0) {
+    if (verbose) {
+      Serial.printf("[WiFi] AP policy: %d client(s) on AP, skip stop\n", clients);
+    }
+    return false;
+  }
+
+  // Режим радио не AP+STA — гасить интерфейс AP нечем.
+  if (WiFi.getMode() != WIFI_AP_STA) {
+    if (verbose) {
+      Serial.printf("[WiFi] AP policy: mode=%d is not AP+STA, skip stop\n",
+                    (int)WiFi.getMode());
+    }
+    return false;
+  }
+
+  // Гасим AP: переводим радио в режим «только STA».
+  WiFi.mode(WIFI_STA);
+  apRunning = false;
+  apDisabledByPolicy = true;
+  lastApPolicyStopMs = millis();
+  Serial.printf("[WiFi] AP disabled by policy (%s), STA only mode\n", reason);
+  saveEventLog(LOG_INFO, EVENT_WIFI_AP_STOPPED, 0);
+  return true;
+}
+
+/**
  * @brief Политика использования AP.
  *
  * По умолчанию (DEFAULT_AP_ALWAYS_ON = 0) AP отключается сразу после успешного
@@ -457,8 +536,10 @@ static void optimizeWiFiMode() {
   static unsigned long lastOptimizeCheck = 0;
   unsigned long now = millis();
   
-  // Проверяем раз в 15 секунд — AP гасится вскоре после подключения к роутеру.
-  if (now - lastOptimizeCheck < 15000) {
+  // Страховочная проверка политики AP. Основное гашение выполняется по событию
+  // успешного подключения STA (см. loopWifiManager) — здесь лишь подчищаем случаи,
+  // когда клиент был на AP в момент подключения и позже отключился.
+  if (now - lastOptimizeCheck < AP_POLICY_CHECK_INTERVAL_MS) {
     return;
   }
   lastOptimizeCheck = now;
@@ -475,18 +556,8 @@ static void optimizeWiFiMode() {
     return;
   }
 
-  // Режим экономии: отключаем AP если STA подключён и нет клиентов AP.
-  // apDisabledByPolicy помечает, что AP выключена НАМЕРЕННО: иначе checkAPHealth
-  // тут же поднимет её заново и получится бесконечный цикл старт/стоп AP.
-  if (WiFi.status() == WL_CONNECTED && WiFi.softAPgetStationNum() == 0) {
-    if (WiFi.getMode() == WIFI_AP_STA) {
-      WiFi.mode(WIFI_STA);
-      apRunning = false;
-      apDisabledByPolicy = true;
-      Serial.println("[WiFi] AP disabled by policy (ap_always_on=0), STA only mode");
-      saveEventLog(LOG_INFO, EVENT_WIFI_AP_STOPPED, 0);
-    }
-  }
+  // Режим экономии: страховочное гашение AP (verbose=false, чтобы не спамить).
+  disableApByPolicy("optimize", false);
 }
 
 // Мониторинг качества сигнала Wi-Fi
@@ -568,6 +639,9 @@ void loopWifiManager() {
       fallbackApActive = false;
       // update lastAttemptEndMs so we don't immediately schedule a new attempt
       lastAttemptEndMs = now;
+      // Гасим AP сразу по факту подключения STA — без ожидания периодической
+      // проверки (раньше это происходило с задержкой до 15 с).
+      disableApByPolicy("sta-connected", true);
       return;
     }
     if (now - attemptStartMs > WIFI_ATTEMPT_TIMEOUT_MS) {

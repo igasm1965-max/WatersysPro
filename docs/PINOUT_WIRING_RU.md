@@ -289,4 +289,4 @@ strapping-пин, поэтому к нему не следует подключ�
 
 ---
 
-*WaterSysPro v1.7.2 — распиновка актуальна для [`include/config.h`](include/config.h:253)*
+*WaterSysPro v1.7.3 — распиновка актуальна для [`include/config.h`](include/config.h:253)*

@@ -7,12 +7,12 @@
 ## 🏠 Корневые документы
 
 - **[README.md](README.md)** — единый канонический обзор проекта (русский): возможности, быстрый старт, структура, настройка
-- **[CHANGELOG.md](CHANGELOG.md)** — история изменений (v1.7.2 → v1.0.0)
+- **[CHANGELOG.md](CHANGELOG.md)** — история изменений (v1.7.3 → v1.0.0)
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — архитектура системы и статус компонентов
 - **[VERSIONING.md](VERSIONING.md)** — управление версиями и соглашение о коммитах
 - **[NTP_SYNC_IMPLEMENTATION.md](NTP_SYNC_IMPLEMENTATION.md)** — синхронизация времени через NTP
 - **[LICENSE](LICENSE)** — лицензия MIT
-- **[VERSION](VERSION)** — текущая версия (1.7.2)
+- **[VERSION](VERSION)** — текущая версия (1.7.3)
 
 ---
 
@@ -105,7 +105,7 @@
 
 ---
 
-## 💾 Версия: 1.7.2
+## 💾 Версия: 1.7.3
 
 - **Статус:** ✅ Финализирован
 - **Стек:** ESP32 (C++/PlatformIO) + Node.js/Express + React Native/Expo
